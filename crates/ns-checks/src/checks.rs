@@ -160,6 +160,7 @@ pub fn check_c03_device_states(id: String, platform: &dyn Platform, cx: &OpCtx) 
             disabled_count,
             faulty_count,
             problem_codes,
+            ..
         }) => CheckResult {
             id: ResultId(id),
             check: CheckId::C03,

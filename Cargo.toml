@@ -6,6 +6,8 @@ members = [
     "crates/ns-checks",
     "crates/ns-runner",
     "crates/ns-analysis",
+    "crates/ns-platform-windows",
+    "crates/ns-app",
 ]
 resolver = "2"
 
@@ -24,6 +26,8 @@ ns-model = { path = "crates/ns-model" }
 ns-platform = { path = "crates/ns-platform" }
 ns-checks = { path = "crates/ns-checks" }
 ns-runner = { path = "crates/ns-runner" }
+ns-analysis = { path = "crates/ns-analysis" }
+ns-platform-windows = { path = "crates/ns-platform-windows" }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Devices_DeviceAndDriverInstallation",

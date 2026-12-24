@@ -94,6 +94,9 @@ impl RecBuilder {
         AdapterRecord {
             luid: Luid(luid),
             if_index: IfIndex(if_idx),
+            friendly_name: String::new(),
+            description: String::new(),
+            if_type: 6,
             kind: AdapterKind::Physical,
             is_tunnel: false,
             is_ndis_filter: false,
@@ -101,7 +104,10 @@ impl RecBuilder {
             oper_up: true,
             media_up: true,
             dhcp_on: true,
+            dhcp_server: None,
             lease_valid: Some(true),
+            ipv4_metric: None,
+            ipv6_metric: None,
             mac: None,
             mtu: 1500,
             link_speed_bps: Some(1_000_000_000),
@@ -166,6 +172,7 @@ impl RecBuilder {
                 disabled_count: 0,
                 faulty_count: 0,
                 problem_codes: vec![],
+                devices: vec![],
             }),
         );
         self.put(

@@ -13,10 +13,27 @@ pub struct AddressEntry {
     pub dad_state: DadState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DeviceStateRecord {
+    pub instance_id: String,
+    pub friendly_name: String,
+    pub device_desc: String,
+    pub devnode_status: u32,
+    pub problem_code: u32,
+    pub disabled: bool,
+    pub faulty: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterRecord {
     pub luid: Luid,
     pub if_index: IfIndex,
+    #[serde(default)]
+    pub friendly_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub if_type: u32,
     pub kind: AdapterKind,
     pub is_tunnel: bool,
     pub is_ndis_filter: bool,
@@ -24,7 +41,13 @@ pub struct AdapterRecord {
     pub oper_up: bool,
     pub media_up: bool,
     pub dhcp_on: bool,
+    #[serde(default)]
+    pub dhcp_server: Option<SensitiveIp>,
     pub lease_valid: Option<bool>,
+    #[serde(default)]
+    pub ipv4_metric: Option<u32>,
+    #[serde(default)]
+    pub ipv6_metric: Option<u32>,
     pub mac: Option<MacAddr>,
     pub mtu: u32,
     pub link_speed_bps: Option<u64>,
@@ -202,6 +225,8 @@ pub enum SystemData {
         disabled_count: u32,
         faulty_count: u32,
         problem_codes: Vec<u32>,
+        #[serde(default)]
+        devices: Vec<DeviceStateRecord>,
     },
     Ncsi {
         states: Vec<(Luid, bool)>,

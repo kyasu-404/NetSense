@@ -1,0 +1,12 @@
+[package]
+name = "ns-platform-windows"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+ns-model.workspace = true
+ns-platform.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

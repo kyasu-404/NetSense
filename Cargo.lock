@@ -2009,6 +2009,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ns-app"
+version = "0.0.1"
+dependencies = [
+ "clap",
+ "ns-analysis",
+ "ns-checks",
+ "ns-model",
+ "ns-platform",
+ "ns-platform-windows",
+ "ns-runner",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ns-checks"
 version = "0.0.1"
 dependencies = [
@@ -2032,6 +2047,15 @@ dependencies = [
  "ns-model",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ns-platform-windows"
+version = "0.0.1"
+dependencies = [
+ "ns-model",
+ "ns-platform",
+ "windows 0.101.0",
 ]
 
 [[package]]
