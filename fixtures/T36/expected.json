@@ -1,0 +1,19 @@
+{
+  "id": "T36",
+  "status": "problems_found",
+  "reach": null,
+  "active": [
+    {
+      "id": "H09",
+      "confidence": "high"
+    }
+  ],
+  "refuted": [],
+  "consequences": [],
+  "absent": [
+    "H08"
+  ],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": "limitation_c09_unconfirmed_path"
+}

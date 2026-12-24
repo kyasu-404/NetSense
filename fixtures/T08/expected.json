@@ -1,0 +1,19 @@
+{
+  "id": "T08",
+  "status": "problems_found",
+  "reach": "none",
+  "active": [
+    {
+      "id": "H22",
+      "confidence": "high"
+    }
+  ],
+  "refuted": [],
+  "consequences": [],
+  "absent": [
+    "H09"
+  ],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": null
+}

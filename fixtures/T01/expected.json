@@ -1,0 +1,12 @@
+{
+  "id": "T01",
+  "status": "confirmed",
+  "reach": null,
+  "active": [],
+  "refuted": [],
+  "consequences": [],
+  "absent": [],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": null
+}

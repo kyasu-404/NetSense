@@ -1,0 +1,15 @@
+[package]
+name = "ns-analysis"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+ns-model.workspace = true
+
+[dev-dependencies]
+ns-platform.workspace = true
+ns-checks.workspace = true
+ns-runner.workspace = true
+serde.workspace = true
+serde_json.workspace = true

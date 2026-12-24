@@ -1,0 +1,12 @@
+{
+  "id": "T34",
+  "status": "insufficient_data",
+  "reach": "service",
+  "active": [],
+  "refuted": [],
+  "consequences": [],
+  "absent": [],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": "limitation_unc_share_only445"
+}

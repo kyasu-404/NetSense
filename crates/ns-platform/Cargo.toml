@@ -1,0 +1,10 @@
+[package]
+name = "ns-platform"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+ns-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true

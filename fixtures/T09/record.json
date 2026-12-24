@@ -1,0 +1,526 @@
+{
+  "schema_version": 1,
+  "config": {
+    "scenario": "internet",
+    "mode": "quick",
+    "target": null,
+    "selected_adapter": null,
+    "no_external": false,
+    "ipv4_targets": [
+      "1.1.1.1",
+      "8.8.8.8",
+      "77.88.88.8"
+    ],
+    "ipv6_targets": [
+      "2606:4700:4700::1111",
+      "2001:4860:4860::8888",
+      "2a02:6b8::feed:ff"
+    ],
+    "dns_names": [
+      "www.msftconnecttest.com",
+      "ya.ru",
+      "example.com"
+    ],
+    "control_http_url": "http://www.msftconnecttest.com/connecttest.txt",
+    "control_http_expected_body": "Microsoft Connect Test",
+    "control_ipv6_http_url": "http://ipv6.msftconnecttest.com/connecttest.txt",
+    "control_https_urls": [
+      "https://ya.ru/",
+      "https://www.microsoft.com/"
+    ],
+    "phase_budgets_ms": {
+      "p0_ms": 2000,
+      "p1_ms": 4000,
+      "p2_ms": 5000,
+      "p3_ms": 13000,
+      "p4_ms": 4000,
+      "quick_total_ms": 30000,
+      "extended_total_ms": 120000
+    }
+  },
+  "cancelled_at_start": false,
+  "entries": [
+    {
+      "key": {
+        "op": "best_interface",
+        "params": "",
+        "iface": null,
+        "family": "v4",
+        "target": "192.168.1.1",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "luid",
+        "payload": 1
+      }
+    },
+    {
+      "key": {
+        "op": "best_route",
+        "params": "",
+        "iface": null,
+        "family": "v4",
+        "target": "1.1.1.1",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "route",
+        "payload": {
+          "iface": 1,
+          "destination": "0.0.0.0",
+          "prefix_len": 0,
+          "next_hop": "192.168.1.1",
+          "metric": 25,
+          "via_tunnel": false,
+          "gw_in_prefix": true
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=A,server=,bypass=true",
+        "iface": null,
+        "family": null,
+        "target": "example.com",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": 1
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=A,server=,bypass=true",
+        "iface": null,
+        "family": null,
+        "target": "www.msftconnecttest.com",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": 1
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=A,server=,bypass=true",
+        "iface": null,
+        "family": null,
+        "target": "ya.ru",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": 1
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=A,server=192.168.1.1,bypass=true",
+        "iface": null,
+        "family": "v4",
+        "target": "www.msftconnecttest.com",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "http_get",
+        "params": "",
+        "iface": null,
+        "family": null,
+        "target": "http://www.msftconnecttest.com/connecttest.txt",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "http_outcome",
+        "payload": {
+          "status_code": null,
+          "body": null,
+          "redirect": false,
+          "location_header": null,
+          "date_skew_s": 0,
+          "tls_error": "none",
+          "proxy_connect": "none",
+          "path_iface": 1,
+          "local_ip": null,
+          "remote_ip": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "http_get",
+        "params": "",
+        "iface": null,
+        "family": null,
+        "target": "https://www.microsoft.com/",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "http_outcome",
+        "payload": {
+          "status_code": 200,
+          "body": null,
+          "redirect": false,
+          "location_header": null,
+          "date_skew_s": 0,
+          "tls_error": "none",
+          "proxy_connect": "none",
+          "path_iface": 1,
+          "local_ip": null,
+          "remote_ip": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "http_get",
+        "params": "",
+        "iface": null,
+        "family": null,
+        "target": "https://ya.ru/",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "http_outcome",
+        "payload": {
+          "status_code": 200,
+          "body": null,
+          "redirect": false,
+          "location_header": null,
+          "date_skew_s": 0,
+          "tls_error": "none",
+          "proxy_connect": "none",
+          "path_iface": 1,
+          "local_ip": null,
+          "remote_ip": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "icmp_echo",
+        "params": "size=32,df=false,ttl=",
+        "iface": 1,
+        "family": "v4",
+        "target": "192.168.1.1",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "icmp_reply",
+        "payload": {
+          "replied": true,
+          "too_big": false,
+          "rtt_ms": 1,
+          "responder": "192.168.1.1",
+          "path_iface": 1
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "icmp_echo",
+        "params": "size=32,df=false,ttl=",
+        "iface": 1,
+        "family": "v4",
+        "target": "192.168.1.1",
+        "via": "direct",
+        "attempt": 1
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "icmp_reply",
+        "payload": {
+          "replied": true,
+          "too_big": false,
+          "rtt_ms": 1,
+          "responder": "192.168.1.1",
+          "path_iface": 1
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "icmp_echo",
+        "params": "size=32,df=false,ttl=",
+        "iface": 1,
+        "family": "v4",
+        "target": "192.168.1.1",
+        "via": "direct",
+        "attempt": 2
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "icmp_reply",
+        "payload": {
+          "replied": true,
+          "too_big": false,
+          "rtt_ms": 1,
+          "responder": "192.168.1.1",
+          "path_iface": 1
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "inventory",
+        "params": "",
+        "iface": null,
+        "family": null,
+        "target": null,
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "inventory",
+        "payload": {
+          "adapters": [
+            {
+              "luid": 1,
+              "if_index": 1,
+              "kind": "physical",
+              "is_tunnel": false,
+              "is_ndis_filter": false,
+              "admin_up": true,
+              "oper_up": true,
+              "media_up": true,
+              "dhcp_on": true,
+              "lease_valid": true,
+              "mac": null,
+              "mtu": 1500,
+              "link_speed_bps": 1000000000,
+              "errors_in": 0,
+              "errors_out": 0,
+              "addresses": [
+                {
+                  "addr": "192.168.1.10",
+                  "prefix_len": 24,
+                  "dad_state": "preferred"
+                }
+              ],
+              "gateways": [
+                "192.168.1.1"
+              ],
+              "dns_servers": [
+                "192.168.1.1"
+              ],
+              "dns_suffix": "corp.local"
+            }
+          ],
+          "routes": [],
+          "neighbors": [
+            {
+              "iface": 1,
+              "ip": "192.168.1.1",
+              "mac": null,
+              "state": "reachable"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "proxy_config",
+        "params": "",
+        "iface": null,
+        "family": null,
+        "target": null,
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "proxy_config",
+        "payload": {
+          "auto_detect": false,
+          "pac_url": null,
+          "proxy": null,
+          "proxy_port": null,
+          "proxy_bypass": [],
+          "winhttp_proxy": null,
+          "proxy_required": false
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "system_info",
+        "params": "device_states",
+        "iface": null,
+        "family": null,
+        "target": null,
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "system_data",
+        "payload": {
+          "data": "device_states",
+          "disabled_count": 0,
+          "faulty_count": 0,
+          "problem_codes": []
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "system_info",
+        "params": "ncsi",
+        "iface": null,
+        "family": null,
+        "target": null,
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "system_data",
+        "payload": {
+          "data": "ncsi",
+          "states": [
+            [
+              1,
+              true
+            ]
+          ]
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "system_info",
+        "params": "ncsi_probe_override",
+        "iface": null,
+        "family": null,
+        "target": null,
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "system_data",
+        "payload": {
+          "data": "ncsi_probe_override",
+          "url": null,
+          "expected_body": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "tcp_connect",
+        "params": "port=443",
+        "iface": null,
+        "family": "v4",
+        "target": "1.1.1.1:443",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "tcp_outcome",
+        "payload": {
+          "outcome": "ok",
+          "rtt_ms": 5,
+          "path_iface": 1,
+          "local_ip": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "tcp_connect",
+        "params": "port=443",
+        "iface": null,
+        "family": "v4",
+        "target": "77.88.88.8:443",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "tcp_outcome",
+        "payload": {
+          "outcome": "ok",
+          "rtt_ms": 5,
+          "path_iface": 1,
+          "local_ip": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "tcp_connect",
+        "params": "port=443",
+        "iface": null,
+        "family": "v4",
+        "target": "8.8.8.8:443",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "tcp_outcome",
+        "payload": {
+          "outcome": "ok",
+          "rtt_ms": 5,
+          "path_iface": 1,
+          "local_ip": null
+        }
+      }
+    }
+  ]
+}

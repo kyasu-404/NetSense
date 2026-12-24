@@ -1,0 +1,1518 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ns_model::{
+    AdapterObs, CheckId, CheckResult, CheckStatus, DadState, DnsOutcomeKind, Family, HostName,
+    IpPrefixObs, Luid, NeighborState, Observation, OsError, OsErrorKind, PathInfo, ProxyId,
+    ResultId, Scope, SensitiveIp, TargetId, TcpResultKind, Timestamp, TlsErrorKind, UrlValue, Via,
+};
+use ns_platform::{
+    AdapterRecord, DnsRecordType, DnsRequest, HttpRequest, IcmpRequest, Inventory, OpCtx, Platform,
+    SystemData, SystemQuery, TcpRequest, is_private_or_local_ip,
+};
+
+fn status_from_err(err: &OsError) -> CheckStatus {
+    match err.kind {
+        OsErrorKind::Cancelled => CheckStatus::Cancelled,
+        OsErrorKind::Timeout => CheckStatus::Failed,
+        OsErrorKind::AccessDenied
+        | OsErrorKind::Unsupported
+        | OsErrorKind::MissingInReplay
+        | OsErrorKind::PolicyBlocked
+        | OsErrorKind::Panic
+        | OsErrorKind::InvalidParam => CheckStatus::Unavailable,
+        OsErrorKind::NotFound | OsErrorKind::Other => CheckStatus::Failed,
+    }
+}
+
+fn is_apipa(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.is_link_local())
+}
+
+fn is_global_v6(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && !v6.is_unique_local()
+                && !v6.is_multicast()
+        }
+        IpAddr::V4(_) => false,
+    }
+}
+
+pub fn to_adapter_obs(a: &AdapterRecord) -> AdapterObs {
+    let addresses = a
+        .addresses
+        .iter()
+        .map(|e| IpPrefixObs {
+            addr: e.addr,
+            prefix_len: e.prefix_len,
+            dad_state: e.dad_state,
+            is_apipa: is_apipa(e.addr.0),
+            is_global_v6: is_global_v6(e.addr.0),
+        })
+        .collect();
+    // Фильтрация 0.0.0.0/:: шлюзов на туннелях (вывод M0: IcmpSendEcho2Ex даёт 1214 на 0.0.0.0).
+    let gateways = a
+        .gateways
+        .iter()
+        .copied()
+        .filter(|g| !g.0.is_unspecified())
+        .collect();
+    AdapterObs {
+        luid: a.luid,
+        if_index: a.if_index,
+        kind: a.kind,
+        is_tunnel: a.is_tunnel,
+        admin_up: a.admin_up,
+        oper_up: a.oper_up,
+        media_up: a.media_up,
+        dhcp_on: a.dhcp_on,
+        lease_valid: a.lease_valid,
+        mac: a.mac.clone(),
+        mtu: a.mtu,
+        link_speed_bps: a.link_speed_bps,
+        addresses,
+        gateways,
+        dns_servers: a.dns_servers.clone(),
+        dns_suffix: a.dns_suffix.clone(),
+    }
+}
+
+/// Отфильтровывает NDIS-фильтры (Npcap, Kaspersky, WFP, QoS) — вывод M0.
+pub fn filter_real_adapters(inv: &Inventory) -> Vec<&AdapterRecord> {
+    inv.adapters.iter().filter(|a| !a.is_ndis_filter).collect()
+}
+
+pub fn check_c01_inventory(id: String, inv: &Inventory, duration_ms: u32) -> CheckResult {
+    let adapters: Vec<AdapterObs> = filter_real_adapters(inv)
+        .into_iter()
+        .map(to_adapter_obs)
+        .collect();
+    let has_dup = adapters.iter().any(|a| {
+        a.addresses
+            .iter()
+            .any(|addr| addr.dad_state == DadState::Duplicate)
+    });
+    CheckResult {
+        id: ResultId(id),
+        check: CheckId::C01,
+        scope: Scope::default(),
+        path: PathInfo::default(),
+        started: Timestamp(0),
+        duration_ms,
+        timeout_ms: 2000,
+        status: if has_dup {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Ok
+        },
+        observation: Observation::Adapters { adapters },
+        os_error: None,
+        depends_on: vec![],
+    }
+}
+
+pub fn check_c02_adapter_states(id: String, inv: &Inventory) -> Vec<CheckResult> {
+    filter_real_adapters(inv)
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| CheckResult {
+            id: ResultId(format!("{id}_{i}")),
+            check: CheckId::C02,
+            scope: Scope {
+                iface: Some(a.luid),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(a.luid),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 1000,
+            status: if a.oper_up {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warning
+            },
+            observation: Observation::AdapterState {
+                luid: a.luid,
+                admin_up: a.admin_up,
+                oper_up: a.oper_up,
+                media_up: a.media_up,
+                mtu: a.mtu,
+                is_tunnel: a.is_tunnel,
+                link_speed_bps: a.link_speed_bps,
+                errors_in: a.errors_in,
+                errors_out: a.errors_out,
+            },
+            os_error: None,
+            depends_on: vec![],
+        })
+        .collect()
+}
+
+pub fn check_c03_device_states(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    match platform.system_info(SystemQuery::DeviceStates, cx) {
+        Ok(SystemData::DeviceStates {
+            disabled_count,
+            faulty_count,
+            problem_codes,
+        }) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C03,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: if faulty_count > 0 || disabled_count > 0 {
+                CheckStatus::Warning
+            } else {
+                CheckStatus::Ok
+            },
+            observation: Observation::DeviceStates {
+                disabled_count,
+                faulty_count,
+                problem_codes,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Ok(_) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C03,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::unavailable("device_states_unexpected_variant")),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C03,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c04_best_route(
+    id: String,
+    dst: IpAddr,
+    iface: Option<Luid>,
+    target_id: Option<TargetId>,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let family = match dst {
+        IpAddr::V4(_) => Family::V4,
+        IpAddr::V6(_) => Family::V6,
+    };
+    let scope = Scope {
+        iface,
+        family: Some(family),
+        target: target_id,
+        via: Via::Direct,
+    };
+    match platform.best_route(dst, iface, cx) {
+        Ok(r) => {
+            let next_hop = r.next_hop.filter(|ip| !ip.0.is_unspecified());
+            CheckResult {
+                id: ResultId(id),
+                check: CheckId::C04,
+                scope,
+                path: PathInfo {
+                    iface: Some(r.iface),
+                    local: None,
+                    remote: Some(SensitiveIp(dst)),
+                    next_hop,
+                },
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 1000,
+                status: CheckStatus::Ok,
+                observation: Observation::Route {
+                    found: true,
+                    has_gateway: next_hop.is_some(),
+                    via_tunnel: r.via_tunnel,
+                    gw_in_prefix: r.gw_in_prefix,
+                    next_hop,
+                    metric: Some(r.metric),
+                },
+                os_error: None,
+                depends_on: vec![],
+            }
+        }
+        Err(e) if e.kind == OsErrorKind::NotFound => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C04,
+            scope,
+            path: PathInfo {
+                iface,
+                local: None,
+                remote: Some(SensitiveIp(dst)),
+                next_hop: None,
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 1000,
+            status: CheckStatus::Failed,
+            observation: Observation::Route {
+                found: false,
+                has_gateway: false,
+                via_tunnel: false,
+                gw_in_prefix: None,
+                next_hop: None,
+                metric: None,
+            },
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C04,
+            scope,
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 1000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c05_neighbor(
+    id: String,
+    iface: Luid,
+    gw: SensitiveIp,
+    inv: &Inventory,
+) -> CheckResult {
+    let state = inv
+        .neighbors
+        .iter()
+        .find(|n| n.iface == iface && n.ip == gw)
+        .map(|n| n.state)
+        .unwrap_or(NeighborState::Unknown);
+    let status = match state {
+        NeighborState::Reachable
+        | NeighborState::Stale
+        | NeighborState::Delay
+        | NeighborState::Probe
+        | NeighborState::Permanent => CheckStatus::Ok,
+        NeighborState::Unreachable | NeighborState::Incomplete => CheckStatus::Failed,
+        NeighborState::Unknown => CheckStatus::Unavailable,
+    };
+    let family = match gw.0 {
+        IpAddr::V4(_) => Family::V4,
+        IpAddr::V6(_) => Family::V6,
+    };
+    CheckResult {
+        id: ResultId(id),
+        check: CheckId::C05,
+        scope: Scope {
+            iface: Some(iface),
+            family: Some(family),
+            target: Some(TargetId(gw.to_string())),
+            via: Via::Direct,
+        },
+        path: PathInfo {
+            iface: Some(iface),
+            local: None,
+            remote: Some(gw),
+            next_hop: Some(gw),
+        },
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 1000,
+        status,
+        observation: Observation::Neighbor { ip: gw, state },
+        os_error: None,
+        depends_on: vec![],
+    }
+}
+
+pub fn check_c06_icmp(
+    id: String,
+    target: SensitiveIp,
+    iface: Option<Luid>,
+    source_ip: Option<SensitiveIp>,
+    count: u8,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let family = match target.0 {
+        IpAddr::V4(_) => Family::V4,
+        IpAddr::V6(_) => Family::V6,
+    };
+    let mut sent = 0u32;
+    let mut received = 0u32;
+    let mut rtt_sum = 0u64;
+    let mut path_iface = iface;
+    let mut last_err = None;
+
+    for attempt in 0..count {
+        if cx.is_cancelled() {
+            last_err = Some(OsError::cancelled("icmp_echo"));
+            break;
+        }
+        let req = IcmpRequest {
+            target,
+            source_iface: iface,
+            source_ip,
+            payload_size: 32,
+            dont_fragment: false,
+            ttl: None,
+            timeout_ms: 1000,
+            attempt,
+        };
+        match platform.icmp_echo(req, cx) {
+            Ok(rep) => {
+                sent += 1;
+                if rep.path_iface.is_some() {
+                    path_iface = rep.path_iface;
+                }
+                if rep.replied {
+                    received += 1;
+                    rtt_sum += rep.rtt_ms.unwrap_or(0) as u64;
+                }
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+
+    let loss_pct = ((sent - received) * 100).checked_div(sent).map(|v| v as u8);
+    let status = if sent == 0 {
+        last_err
+            .as_ref()
+            .map(status_from_err)
+            .unwrap_or(CheckStatus::Unavailable)
+    } else if received > 0 {
+        if loss_pct.unwrap_or(0) >= 20 && sent >= 10 {
+            CheckStatus::Warning
+        } else {
+            CheckStatus::Ok
+        }
+    } else {
+        CheckStatus::Failed
+    };
+
+    CheckResult {
+        id: ResultId(id),
+        check: CheckId::C06,
+        scope: Scope {
+            iface,
+            family: Some(family),
+            target: Some(TargetId(target.to_string())),
+            via: Via::Direct,
+        },
+        path: PathInfo {
+            iface: path_iface,
+            local: source_ip,
+            remote: Some(target),
+            next_hop: None,
+        },
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 1000,
+        status,
+        observation: Observation::Icmp {
+            sent,
+            received,
+            loss_pct,
+            avg_rtt_ms: if received > 0 {
+                Some((rtt_sum / received as u64) as u32)
+            } else {
+                None
+            },
+        },
+        os_error: last_err,
+        depends_on: vec![],
+    }
+}
+
+pub fn check_c07_proxy_config(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    match platform.proxy_config(cx) {
+        Ok(cfg) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C07,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: CheckStatus::Ok,
+            observation: Observation::ProxyConfig {
+                auto_detect: cfg.auto_detect,
+                pac_url: cfg.pac_url,
+                proxy: cfg.proxy,
+                proxy_port: cfg.proxy_port,
+                winhttp_proxy: cfg.winhttp_proxy,
+                proxy_required: cfg.proxy_required,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C07,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c07_pac_resolve(
+    id: String,
+    url: &UrlValue,
+    no_external: bool,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    if no_external {
+        return CheckResult {
+            id: ResultId(id),
+            check: CheckId::C07,
+            scope: Scope {
+                target: Some(TargetId(url.0.clone())),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: CheckStatus::NotRun,
+            observation: Observation::ProxyResolution {
+                applies: false,
+                proxy_url: None,
+                proxy_host: None,
+                proxy_port: None,
+                pac_error: false,
+                skipped_no_external: true,
+            },
+            os_error: None,
+            depends_on: vec![],
+        };
+    }
+    match platform.proxy_for_url(url, cx) {
+        Ok(choice) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C07,
+            scope: Scope {
+                target: Some(TargetId(url.0.clone())),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: if choice.pac_error {
+                CheckStatus::Failed
+            } else {
+                CheckStatus::Ok
+            },
+            observation: Observation::ProxyResolution {
+                applies: choice.applies,
+                proxy_url: choice.proxy_url,
+                proxy_host: choice.proxy_host,
+                proxy_port: choice.proxy_port,
+                pac_error: choice.pac_error,
+                skipped_no_external: false,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C07,
+            scope: Scope {
+                target: Some(TargetId(url.0.clone())),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+/// C08: системное разрешение имён без кеша (`pDnsServerList = NULL`).
+/// Поправка v0.3.1: без выбора адаптера `InterfaceIndex = 0`, с выбором — индекс выбранного адаптера.
+pub fn check_c08_dns_system(
+    id: String,
+    name: &HostName,
+    is_target: bool,
+    selected_iface: Option<(Luid, u32)>,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let iface_index = selected_iface.map(|(_, idx)| idx).unwrap_or(0);
+    let req = DnsRequest {
+        name: name.clone(),
+        record_type: DnsRecordType::A,
+        server: None,
+        iface_index: if iface_index > 0 {
+            Some(iface_index)
+        } else {
+            None
+        },
+        bypass_cache: true,
+        timeout_ms: 4000,
+        attempt: 0,
+    };
+    let scope = Scope {
+        iface: selected_iface.map(|(l, _)| l),
+        family: Some(Family::V4),
+        target: Some(TargetId(name.0.clone())),
+        via: Via::Direct,
+    };
+    match platform.dns_query(req, cx) {
+        Ok(out) => {
+            let public_name_private_ip = !is_target
+                && !out.addrs.is_empty()
+                && out.addrs.iter().all(|ip| is_private_or_local_ip(ip.0));
+            let status = match out.outcome {
+                DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain => CheckStatus::Ok,
+                DnsOutcomeKind::Cancelled => CheckStatus::Cancelled,
+                DnsOutcomeKind::Timeout
+                | DnsOutcomeKind::Servfail
+                | DnsOutcomeKind::Refused
+                | DnsOutcomeKind::NoServer
+                | DnsOutcomeKind::Failed => CheckStatus::Failed,
+            };
+            CheckResult {
+                id: ResultId(id),
+                check: CheckId::C08,
+                scope,
+                path: PathInfo {
+                    iface: out.path_iface.or_else(|| selected_iface.map(|(l, _)| l)),
+                    local: None,
+                    remote: None,
+                    next_hop: None,
+                },
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 4000,
+                status,
+                observation: Observation::DnsSystem {
+                    name: name.clone(),
+                    is_target,
+                    outcome: out.outcome,
+                    rcode: out.rcode,
+                    addrs: out.addrs,
+                    public_name_private_ip,
+                    iface_index,
+                },
+                os_error: None,
+                depends_on: vec![],
+            }
+        }
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C08,
+            scope,
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 4000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+/// C09: прямой запрос к конкретному DNS-серверу (`pDnsServerList = [server]`, `InterfaceIndex = 0`).
+/// Поправка v0.3.1 (решение M0):
+/// - Предполагаемый интерфейс определяется через `best_interface(server)`.
+/// - `path.iface` ВСЕГДА `None` и `route_confirmed = false`, поэтому успех C09 через другой адаптер
+///   НЕ подтверждает исправность выбранного адаптера.
+pub fn check_c09_dns_direct(
+    id: String,
+    name: &HostName,
+    server: SensitiveIp,
+    server_is_tunnel: bool,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let estimated_iface = platform.best_interface(server.0, cx).ok();
+    let req = DnsRequest {
+        name: name.clone(),
+        record_type: DnsRecordType::A,
+        server: Some(server),
+        iface_index: None,
+        bypass_cache: true,
+        timeout_ms: 2000,
+        attempt: 0,
+    };
+    let family = match server.0 {
+        IpAddr::V4(_) => Family::V4,
+        IpAddr::V6(_) => Family::V6,
+    };
+    let scope = Scope {
+        iface: None,
+        family: Some(family),
+        target: Some(TargetId(server.to_string())),
+        via: Via::Direct,
+    };
+    match platform.dns_query(req, cx) {
+        Ok(out) => {
+            let status = match out.outcome {
+                DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain => CheckStatus::Ok,
+                DnsOutcomeKind::Cancelled => CheckStatus::Cancelled,
+                _ => CheckStatus::Failed,
+            };
+            CheckResult {
+                id: ResultId(id),
+                check: CheckId::C09,
+                scope,
+                // Критичное правило v0.3.1: маршрут C09 НЕ подтверждён!
+                path: PathInfo {
+                    iface: None,
+                    local: None,
+                    remote: Some(server),
+                    next_hop: None,
+                },
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 2000,
+                status,
+                observation: Observation::DnsDirect {
+                    name: name.clone(),
+                    server,
+                    server_is_local: is_private_or_local_ip(server.0),
+                    server_is_tunnel,
+                    estimated_iface,
+                    route_confirmed: false,
+                    outcome: out.outcome,
+                    rcode: out.rcode,
+                    addrs: out.addrs,
+                },
+                os_error: None,
+                depends_on: vec![],
+            }
+        }
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C09,
+            scope,
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_c10_tcp(
+    id: String,
+    target: SensitiveIp,
+    port: u16,
+    iface: Option<Luid>,
+    is_control: bool,
+    is_user_target: bool,
+    is_unc_445: bool,
+    target_id: TargetId,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let family = match target.0 {
+        IpAddr::V4(_) => Family::V4,
+        IpAddr::V6(_) => Family::V6,
+    };
+    let req = TcpRequest {
+        target,
+        port,
+        source_iface: iface,
+        timeout_ms: 3000,
+        attempt: 0,
+    };
+    let scope = Scope {
+        iface,
+        family: Some(family),
+        target: Some(target_id),
+        via: Via::Direct,
+    };
+    match platform.tcp_connect(req, cx) {
+        Ok(out) => {
+            let status = match out.outcome {
+                TcpResultKind::Ok => CheckStatus::Ok,
+                TcpResultKind::Refused
+                | TcpResultKind::Timeout
+                | TcpResultKind::Unreachable
+                | TcpResultKind::Denied => CheckStatus::Failed,
+            };
+            CheckResult {
+                id: ResultId(id),
+                check: CheckId::C10,
+                scope,
+                path: PathInfo {
+                    iface: out.path_iface.or(iface),
+                    local: out.local_ip,
+                    remote: Some(target),
+                    next_hop: None,
+                },
+                started: Timestamp(0),
+                duration_ms: out.rtt_ms.unwrap_or(0),
+                timeout_ms: 3000,
+                status,
+                observation: Observation::Tcp {
+                    target,
+                    port,
+                    is_control,
+                    is_user_target,
+                    is_unc_445,
+                    outcome: out.outcome,
+                    rtt_ms: out.rtt_ms,
+                },
+                os_error: None,
+                depends_on: vec![],
+            }
+        }
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C10,
+            scope,
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 3000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_c11_http(
+    id: String,
+    url: &UrlValue,
+    proxy_url: Option<&UrlValue>,
+    is_control_http: bool,
+    is_control_https: bool,
+    is_user_target: bool,
+    expected_body: Option<&str>,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let via = match proxy_url {
+        Some(p) => Via::Proxy(ProxyId(p.0.clone())),
+        None => Via::Direct,
+    };
+    let family = if url.0.contains("ipv6.") {
+        Some(Family::V6)
+    } else {
+        Some(Family::V4)
+    };
+    let scope = Scope {
+        iface: None,
+        family,
+        target: Some(TargetId(url.0.clone())),
+        via,
+    };
+    let req = HttpRequest {
+        url: url.clone(),
+        via_proxy: proxy_url.cloned(),
+        timeout_ms: 8000,
+        attempt: 0,
+    };
+    match platform.http_get(req, cx) {
+        Ok(out) => {
+            let control_match = if is_control_http {
+                match (out.status_code, out.body.as_deref(), expected_body) {
+                    (Some(200), Some(body), Some(exp)) if !out.redirect => Some(body.trim() == exp),
+                    _ => Some(false),
+                }
+            } else {
+                None
+            };
+            let ok = if is_control_http {
+                control_match == Some(true)
+            } else if is_control_https {
+                out.tls_error == TlsErrorKind::None && out.status_code.is_some()
+            } else if is_user_target {
+                out.tls_error == TlsErrorKind::None
+                    && out.status_code.is_some_and(|c| (200..300).contains(&c))
+            } else {
+                out.status_code.is_some()
+            };
+            CheckResult {
+                id: ResultId(id),
+                check: CheckId::C11,
+                scope,
+                path: PathInfo {
+                    iface: out.path_iface,
+                    local: out.local_ip,
+                    remote: out.remote_ip,
+                    next_hop: None,
+                },
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 8000,
+                status: if ok {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Failed
+                },
+                observation: Observation::Http {
+                    url: url.clone(),
+                    is_control_http,
+                    is_control_https,
+                    is_user_target,
+                    via_proxy: proxy_url.is_some(),
+                    status_code: out.status_code,
+                    control_match,
+                    redirect: out.redirect,
+                    tls_error: out.tls_error,
+                    proxy_connect: out.proxy_connect,
+                    date_skew_s: out.date_skew_s,
+                    location_header: out.location_header,
+                },
+                os_error: None,
+                depends_on: vec![],
+            }
+        }
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C11,
+            scope,
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 8000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c12_ncsi(id: String, platform: &dyn Platform, cx: &OpCtx) -> Vec<CheckResult> {
+    match platform.system_info(SystemQuery::Ncsi, cx) {
+        Ok(SystemData::Ncsi { states }) => states
+            .into_iter()
+            .enumerate()
+            .map(|(i, (iface, internet))| CheckResult {
+                id: ResultId(format!("{id}_{i}")),
+                check: CheckId::C12,
+                scope: Scope {
+                    iface: Some(iface),
+                    ..Default::default()
+                },
+                path: PathInfo {
+                    iface: Some(iface),
+                    ..Default::default()
+                },
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 2000,
+                status: if internet {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warning
+                },
+                observation: Observation::Ncsi { iface, internet },
+                os_error: None,
+                depends_on: vec![],
+            })
+            .collect(),
+        Ok(_) => vec![],
+        Err(e) => vec![CheckResult {
+            id: ResultId(id),
+            check: CheckId::C12,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        }],
+    }
+}
+
+pub fn check_c13_clock_skew(id: String, http_results: &[CheckResult]) -> Option<CheckResult> {
+    for r in http_results {
+        if let Observation::Http {
+            date_skew_s: Some(skew_s),
+            ..
+        } = &r.observation
+        {
+            return Some(CheckResult {
+                id: ResultId(id),
+                check: CheckId::C13,
+                scope: r.scope.clone(),
+                path: r.path.clone(),
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 0,
+                status: if skew_s.abs() > 300 {
+                    CheckStatus::Warning
+                } else {
+                    CheckStatus::Ok
+                },
+                observation: Observation::ClockSkew { skew_s: *skew_s },
+                os_error: None,
+                depends_on: vec![r.id.clone()],
+            });
+        }
+    }
+    None
+}
+
+pub fn check_c14_wifi(id: String, iface: Luid, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    match platform.system_info(SystemQuery::Wifi { iface }, cx) {
+        Ok(SystemData::Wifi {
+            ssid,
+            rssi_dbm,
+            channel,
+            location_denied,
+        }) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C14,
+            scope: Scope {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 3000,
+            status: if location_denied {
+                CheckStatus::Warning
+            } else {
+                CheckStatus::Ok
+            },
+            observation: Observation::Wifi {
+                iface,
+                ssid,
+                rssi_dbm,
+                channel,
+                location_denied,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Ok(_) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C14,
+            scope: Scope {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 3000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::unavailable("wifi")),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C14,
+            scope: Scope {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 3000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c15_services(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    match platform.system_info(SystemQuery::Services, cx) {
+        Ok(SystemData::Services { stopped }) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C15,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: if stopped.is_empty() {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Failed
+            },
+            observation: Observation::Services { stopped },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Ok(_) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C15,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::unavailable("services")),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C15,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 2000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c16_events(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    match platform.system_info(SystemQuery::Events, cx) {
+        Ok(SystemData::Events {
+            ip_conflict,
+            dhcp_error,
+            driver_error,
+            policy_block,
+        }) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C16,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: if ip_conflict || dhcp_error || driver_error || policy_block {
+                CheckStatus::Warning
+            } else {
+                CheckStatus::Ok
+            },
+            observation: Observation::Events {
+                ip_conflict,
+                dhcp_error,
+                driver_error,
+                policy_block,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Ok(_) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C16,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::unavailable("events")),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C16,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 5000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c17_counters_delta(
+    id: String,
+    iface: Luid,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    match platform.system_info(SystemQuery::CountersDelta { iface }, cx) {
+        Ok(SystemData::CountersDelta {
+            errors_delta,
+            errors_growing,
+        }) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C17,
+            scope: Scope {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 4000,
+            status: if errors_growing {
+                CheckStatus::Warning
+            } else {
+                CheckStatus::Ok
+            },
+            observation: Observation::CountersDelta {
+                iface,
+                errors_delta,
+                errors_growing,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        Ok(_) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C17,
+            scope: Scope {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 4000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::unavailable("counters_delta")),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C17,
+            scope: Scope {
+                iface: Some(iface),
+                ..Default::default()
+            },
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 4000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn check_c18_path_mtu(
+    id: String,
+    target: SensitiveIp,
+    iface: Option<Luid>,
+    iface_mtu: u32,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let header = match target.0 {
+        IpAddr::V4(_) => 28u32,
+        IpAddr::V6(_) => 48u32,
+    };
+    let small_payload = 548u16; // 576 IPv4 packet
+    let full_payload = iface_mtu.saturating_sub(header).min(u16::MAX as u32) as u16;
+
+    let probe = |size: u16| -> Option<(bool, bool)> {
+        let req = IcmpRequest {
+            target,
+            source_iface: iface,
+            source_ip: None,
+            payload_size: size,
+            dont_fragment: true,
+            ttl: None,
+            timeout_ms: 1000,
+            attempt: 0,
+        };
+        platform
+            .icmp_echo(req, cx)
+            .ok()
+            .map(|r| (r.replied, r.too_big))
+    };
+
+    let (small_ok, _) = match probe(small_payload) {
+        Some(v) => v,
+        None => {
+            return CheckResult {
+                id: ResultId(id),
+                check: CheckId::C18,
+                scope: Scope {
+                    iface,
+                    target: Some(TargetId(target.to_string())),
+                    ..Default::default()
+                },
+                path: PathInfo {
+                    iface,
+                    remote: Some(target),
+                    ..Default::default()
+                },
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 15000,
+                status: CheckStatus::Unavailable,
+                observation: Observation::PathMtu {
+                    iface_mtu,
+                    small_ok: None,
+                    full_ok: None,
+                    max_ok: None,
+                    too_big: None,
+                    large_fails: None,
+                },
+                os_error: None,
+                depends_on: vec![],
+            };
+        }
+    };
+
+    if !small_ok {
+        return CheckResult {
+            id: ResultId(id),
+            check: CheckId::C18,
+            scope: Scope {
+                iface,
+                target: Some(TargetId(target.to_string())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface,
+                remote: Some(target),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 15000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::PathMtu {
+                iface_mtu,
+                small_ok: Some(false),
+                full_ok: None,
+                max_ok: None,
+                too_big: Some(false),
+                large_fails: None,
+            },
+            os_error: None,
+            depends_on: vec![],
+        };
+    }
+
+    let (full_ok, full_too_big) = probe(full_payload).unwrap_or((false, false));
+    CheckResult {
+        id: ResultId(id),
+        check: CheckId::C18,
+        scope: Scope {
+            iface,
+            target: Some(TargetId(target.to_string())),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface,
+            remote: Some(target),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 15000,
+        status: if full_ok {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warning
+        },
+        observation: Observation::PathMtu {
+            iface_mtu,
+            small_ok: Some(true),
+            full_ok: Some(full_ok),
+            max_ok: if full_ok {
+                Some(iface_mtu)
+            } else {
+                Some(small_payload as u32 + header)
+            },
+            too_big: Some(full_too_big),
+            large_fails: Some(!full_ok),
+        },
+        os_error: None,
+        depends_on: vec![],
+    }
+}
+
+pub fn check_c19_trace(
+    id: String,
+    target: SensitiveIp,
+    iface: Option<Luid>,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    let mut hops = 0u32;
+    let mut reached = false;
+    for ttl in 1..=30u8 {
+        if cx.is_cancelled() {
+            break;
+        }
+        let req = IcmpRequest {
+            target,
+            source_iface: iface,
+            source_ip: None,
+            payload_size: 32,
+            dont_fragment: false,
+            ttl: Some(ttl),
+            timeout_ms: 800,
+            attempt: 0,
+        };
+        match platform.icmp_echo(req, cx) {
+            Ok(rep) => {
+                hops = ttl as u32;
+                if rep.responder == Some(target) && rep.replied {
+                    reached = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    CheckResult {
+        id: ResultId(id),
+        check: CheckId::C19,
+        scope: Scope {
+            iface,
+            target: Some(TargetId(target.to_string())),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface,
+            remote: Some(target),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 25000,
+        status: if reached {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Warning
+        },
+        observation: Observation::Trace { hops, reached },
+        os_error: None,
+        depends_on: vec![],
+    }
+}
+
+pub fn check_c20_domain_controller(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    match platform.system_info(SystemQuery::DomainController, cx) {
+        Ok(SystemData::DomainController {
+            domain_joined,
+            dc_found,
+            dc_tcp_ok,
+        }) => {
+            let status = if !domain_joined {
+                CheckStatus::NotApplicable
+            } else if dc_found == Some(true) && dc_tcp_ok == Some(true) {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Failed
+            };
+            CheckResult {
+                id: ResultId(id),
+                check: CheckId::C20,
+                scope: Scope::default(),
+                path: PathInfo::default(),
+                started: Timestamp(0),
+                duration_ms: 0,
+                timeout_ms: 8000,
+                status,
+                observation: Observation::DomainController {
+                    domain_joined,
+                    dc_found,
+                    dc_tcp_ok,
+                },
+                os_error: None,
+                depends_on: vec![],
+            }
+        }
+        Ok(_) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C20,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 8000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::unavailable("domain_controller")),
+            depends_on: vec![],
+        },
+        Err(e) => CheckResult {
+            id: ResultId(id),
+            check: CheckId::C20,
+            scope: Scope::default(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 8000,
+            status: status_from_err(&e),
+            observation: Observation::None,
+            os_error: Some(e),
+            depends_on: vec![],
+        },
+    }
+}
+
+pub fn default_control_ipv4() -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))
+}
+
+pub fn default_control_ipv6() -> IpAddr {
+    IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111))
+}

@@ -1,0 +1,17 @@
+{
+  "id": "T15",
+  "status": "problems_found",
+  "reach": null,
+  "active": [
+    {
+      "id": "H13",
+      "confidence": "high"
+    }
+  ],
+  "refuted": [],
+  "consequences": [],
+  "absent": [],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": null
+}

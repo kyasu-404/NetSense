@@ -1,0 +1,20 @@
+{
+  "id": "T30",
+  "status": "insufficient_data",
+  "reach": null,
+  "active": [
+    {
+      "id": "H11",
+      "confidence": "low"
+    }
+  ],
+  "refuted": [],
+  "consequences": [],
+  "absent": [
+    "H08",
+    "H15"
+  ],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": "limitation_proxy407_no_auth"
+}

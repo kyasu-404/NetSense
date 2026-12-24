@@ -1,0 +1,19 @@
+{
+  "id": "T11",
+  "status": "problems_found",
+  "reach": null,
+  "active": [
+    {
+      "id": "H07",
+      "confidence": "medium"
+    }
+  ],
+  "refuted": [],
+  "consequences": [],
+  "absent": [
+    "H08"
+  ],
+  "zero_policy_violations": true,
+  "allow_missing_keys": false,
+  "must_contain_limitation": null
+}

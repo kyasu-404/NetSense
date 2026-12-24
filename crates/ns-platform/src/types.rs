@@ -1,0 +1,260 @@
+use std::net::IpAddr;
+
+use ns_model::{
+    AdapterKind, DadState, DnsOutcomeKind, HostName, IfIndex, Luid, MacAddr, NeighborState,
+    ProxyConnectKind, SensitiveIp, Ssid, TcpResultKind, TlsErrorKind, UrlValue,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressEntry {
+    pub addr: SensitiveIp,
+    pub prefix_len: u8,
+    pub dad_state: DadState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterRecord {
+    pub luid: Luid,
+    pub if_index: IfIndex,
+    pub kind: AdapterKind,
+    pub is_tunnel: bool,
+    pub is_ndis_filter: bool,
+    pub admin_up: bool,
+    pub oper_up: bool,
+    pub media_up: bool,
+    pub dhcp_on: bool,
+    pub lease_valid: Option<bool>,
+    pub mac: Option<MacAddr>,
+    pub mtu: u32,
+    pub link_speed_bps: Option<u64>,
+    pub errors_in: u64,
+    pub errors_out: u64,
+    pub addresses: Vec<AddressEntry>,
+    pub gateways: Vec<SensitiveIp>,
+    pub dns_servers: Vec<SensitiveIp>,
+    pub dns_suffix: Option<HostName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Route {
+    pub iface: Luid,
+    pub destination: SensitiveIp,
+    pub prefix_len: u8,
+    pub next_hop: Option<SensitiveIp>,
+    pub metric: u32,
+    pub via_tunnel: bool,
+    pub gw_in_prefix: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeighborEntry {
+    pub iface: Luid,
+    pub ip: SensitiveIp,
+    pub mac: Option<MacAddr>,
+    pub state: NeighborState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Inventory {
+    pub adapters: Vec<AdapterRecord>,
+    pub routes: Vec<Route>,
+    pub neighbors: Vec<NeighborEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProxyConfig {
+    pub auto_detect: bool,
+    pub pac_url: Option<UrlValue>,
+    pub proxy: Option<HostName>,
+    pub proxy_port: Option<u16>,
+    pub proxy_bypass: Vec<String>,
+    pub winhttp_proxy: Option<HostName>,
+    pub proxy_required: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ProxyChoice {
+    pub applies: bool,
+    pub proxy_url: Option<UrlValue>,
+    pub proxy_host: Option<HostName>,
+    pub proxy_port: Option<u16>,
+    pub pac_error: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcmpRequest {
+    pub target: SensitiveIp,
+    pub source_iface: Option<Luid>,
+    pub source_ip: Option<SensitiveIp>,
+    pub payload_size: u16,
+    pub dont_fragment: bool,
+    pub ttl: Option<u8>,
+    pub timeout_ms: u32,
+    pub attempt: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcmpReply {
+    pub replied: bool,
+    pub too_big: bool,
+    pub rtt_ms: Option<u32>,
+    pub responder: Option<SensitiveIp>,
+    pub path_iface: Option<Luid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpRequest {
+    pub target: SensitiveIp,
+    pub port: u16,
+    pub source_iface: Option<Luid>,
+    pub timeout_ms: u32,
+    pub attempt: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpOutcome {
+    pub outcome: TcpResultKind,
+    pub rtt_ms: Option<u32>,
+    pub path_iface: Option<Luid>,
+    pub local_ip: Option<SensitiveIp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsRecordType {
+    A,
+    Aaaa,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRequest {
+    pub name: HostName,
+    pub record_type: DnsRecordType,
+    /// Если `Some`, выполняется прямой запрос C09 (при этом `iface_index` ОБЯЗАН быть `None`!).
+    pub server: Option<SensitiveIp>,
+    /// Если `Some`, выполняется системный запрос C08 через указанный адаптер (`server` ОБЯЗАН быть `None`!).
+    pub iface_index: Option<u32>,
+    pub bypass_cache: bool,
+    pub timeout_ms: u32,
+    pub attempt: u8,
+}
+
+impl DnsRequest {
+    pub fn validate(&self) -> Result<(), ns_model::OsError> {
+        if self.server.is_some() && self.iface_index.is_some() {
+            return Err(ns_model::OsError::invalid_param(
+                "DnsQueryEx forbids combining pDnsServerList and InterfaceIndex",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsOutcome {
+    pub outcome: DnsOutcomeKind,
+    pub rcode: Option<u32>,
+    pub addrs: Vec<SensitiveIp>,
+    pub path_iface: Option<Luid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpRequest {
+    pub url: UrlValue,
+    pub via_proxy: Option<UrlValue>,
+    pub timeout_ms: u32,
+    pub attempt: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpOutcome {
+    pub status_code: Option<u16>,
+    pub body: Option<String>,
+    pub redirect: bool,
+    pub location_header: Option<UrlValue>,
+    pub date_skew_s: Option<i64>,
+    pub tls_error: TlsErrorKind,
+    pub proxy_connect: ProxyConnectKind,
+    pub path_iface: Option<Luid>,
+    pub local_ip: Option<SensitiveIp>,
+    pub remote_ip: Option<SensitiveIp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case")]
+pub enum SystemQuery {
+    DeviceStates,
+    Ncsi,
+    Wifi { iface: Luid },
+    Services,
+    Events,
+    CountersDelta { iface: Luid },
+    DomainController,
+    NcsiProbeOverride,
+    Neighbors { iface: Option<Luid> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "data", rename_all = "snake_case")]
+pub enum SystemData {
+    DeviceStates {
+        disabled_count: u32,
+        faulty_count: u32,
+        problem_codes: Vec<u32>,
+    },
+    Ncsi {
+        states: Vec<(Luid, bool)>,
+    },
+    Wifi {
+        ssid: Option<Ssid>,
+        rssi_dbm: Option<i32>,
+        channel: Option<u32>,
+        location_denied: bool,
+    },
+    Services {
+        stopped: Vec<String>,
+    },
+    Events {
+        ip_conflict: bool,
+        dhcp_error: bool,
+        driver_error: bool,
+        policy_block: bool,
+    },
+    CountersDelta {
+        errors_delta: u64,
+        errors_growing: bool,
+    },
+    DomainController {
+        domain_joined: bool,
+        dc_found: Option<bool>,
+        dc_tcp_ok: Option<bool>,
+    },
+    NcsiProbeOverride {
+        url: Option<UrlValue>,
+        expected_body: Option<String>,
+    },
+    Neighbors {
+        entries: Vec<NeighborEntry>,
+    },
+}
+
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if let Some(b) = authority.strip_prefix('[') {
+        let end = b.find(']')?;
+        Some(b[..end].to_owned())
+    } else if let Some(idx) = authority.rfind(':') {
+        let h = &authority[..idx];
+        if h.parse::<IpAddr>().is_ok() || !h.is_empty() {
+            Some(h.to_owned())
+        } else {
+            None
+        }
+    } else {
+        Some(authority.to_owned())
+    }
+}

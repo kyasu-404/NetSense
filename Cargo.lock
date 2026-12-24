@@ -1997,6 +1997,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "ns-analysis"
+version = "0.0.1"
+dependencies = [
+ "ns-checks",
+ "ns-model",
+ "ns-platform",
+ "ns-runner",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ns-checks"
+version = "0.0.1"
+dependencies = [
+ "ns-model",
+ "ns-platform",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ns-model"
+version = "0.0.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "ns-platform"
+version = "0.0.1"
+dependencies = [
+ "ns-model",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ns-runner"
+version = "0.0.1"
+dependencies = [
+ "ns-checks",
+ "ns-model",
+ "ns-platform",
+]
+
+[[package]]
 name = "ns-spikes"
 version = "0.0.1"
 dependencies = [

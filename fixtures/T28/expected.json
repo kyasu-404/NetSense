@@ -1,0 +1,14 @@
+{
+  "id": "T28",
+  "status": "insufficient_data",
+  "reach": null,
+  "active": [],
+  "refuted": [],
+  "consequences": [],
+  "absent": [
+    "H08"
+  ],
+  "zero_policy_violations": true,
+  "allow_missing_keys": true,
+  "must_contain_limitation": null
+}

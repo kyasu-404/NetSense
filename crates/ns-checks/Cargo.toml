@@ -1,0 +1,11 @@
+[package]
+name = "ns-checks"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+ns-model.workspace = true
+ns-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
