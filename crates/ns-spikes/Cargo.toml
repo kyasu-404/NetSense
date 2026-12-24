@@ -1,0 +1,19 @@
+[package]
+name = "ns-spikes"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "ns-spikes"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+eframe.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
