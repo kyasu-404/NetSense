@@ -52,6 +52,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                                 ToolKind::Traceroute | ToolKind::Mtu => "IP-адрес или имя хоста",
                             },
                         );
+                        let input_w = ui.available_width().min(420.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut app.tool_target)
                                 .hint_text(match app.tool_kind {
@@ -62,7 +63,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                                     }
                                     _ => "1.1.1.1",
                                 })
-                                .desired_width(380.0),
+                                .desired_width(input_w),
                         );
                         ui.add_space(6.0);
 

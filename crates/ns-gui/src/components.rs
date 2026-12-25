@@ -1,8 +1,11 @@
 use eframe::egui::{
-    self, Align2, Button, Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2,
+    self, Align2, Button, Color32, ColorImage, CornerRadius, FontId, Frame, Margin, RichText,
+    Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 
 use crate::theme::Palette;
+
+const APP_ICON_RGBA_64: &[u8] = include_bytes!("../assets/netsense-64.rgba");
 
 /// Тон статусного индикатора (всегда отображается вместе со значком и текстом).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,18 +85,18 @@ pub fn secondary_button(ui: &mut Ui, pal: &Palette, text: &str, size: [f32; 2]) 
 
 pub fn status_badge(ui: &mut Ui, pal: &Palette, tone: StatusTone, icon: &str, text: &str) {
     let (fg, bg) = tone.colors(pal);
+    let label = if icon.is_empty() {
+        text.to_owned()
+    } else {
+        format!("{icon} {text}")
+    };
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, fg))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("{icon} {text}"))
-                    .size(12.5)
-                    .color(fg)
-                    .strong(),
-            );
+            ui.label(RichText::new(label).size(12.5).color(fg).strong());
         });
 }
 
@@ -102,21 +105,37 @@ pub fn card_frame(pal: &Palette) -> Frame {
         .fill(pal.surface)
         .stroke(Stroke::new(1.0_f32, pal.line))
         .corner_radius(6)
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(14))
 }
 
 pub fn card<R>(ui: &mut Ui, pal: &Palette, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    card_frame(pal).show(ui, add_contents).inner
+    let avail = ui.available_width();
+    card_frame(pal)
+        .show(ui, |ui| {
+            let inner = (avail - 30.0).max(120.0);
+            ui.set_min_width(inner);
+            ui.set_max_width(inner);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            add_contents(ui)
+        })
+        .inner
 }
 
 pub fn callout(ui: &mut Ui, pal: &Palette, tone: StatusTone, add_contents: impl FnOnce(&mut Ui)) {
     let (fg, bg) = tone.colors(pal);
+    let avail = ui.available_width();
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, fg))
         .corner_radius(6)
         .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, add_contents);
+        .show(ui, |ui| {
+            let inner = (avail - 26.0).max(120.0);
+            ui.set_min_width(inner);
+            ui.set_max_width(inner);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            add_contents(ui);
+        });
 }
 
 /// Прогресс строго по завершённым этапам (без выдуманных процентов).
@@ -130,7 +149,7 @@ pub fn stage_progress(
 ) {
     let total = total_stages.max(1);
     let done = completed_stages.min(total);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spinner();
         ui.label(
             RichText::new(format!(
@@ -154,58 +173,94 @@ pub fn stage_progress(
 }
 
 pub fn empty_state(ui: &mut Ui, pal: &Palette, title: &str, hint: &str) {
-    ui.add_space(32.0);
+    ui.add_space(28.0);
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(title).size(18.0).color(pal.ink).strong());
         ui.add_space(4.0);
         ui.label(RichText::new(hint).size(14.0).color(pal.muted));
     });
+    ui.add_space(28.0);
 }
 
-/// Тёмно-синяя шапка с мятным акцентом (перенесена из визуальной системы LAN Scanner).
-pub fn app_header<R>(
+fn header_logo_texture(ctx: &egui::Context) -> TextureHandle {
+    let id = egui::Id::unique("ns_header_logo_tex");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return tex;
+    }
+    let img = ColorImage::from_rgba_unmultiplied([64, 64], APP_ICON_RGBA_64);
+    let tex = ctx.load_texture("netsense_logo", img, TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Адаптивная тёмно-синяя шапка с логотипом NetSense и навигацией (не накладывается на узких окнах и при масштабировании DPI).
+pub fn app_header(
     ui: &mut Ui,
     pal: &Palette,
     title: &str,
     version: &str,
-    right_content: impl FnOnce(&mut Ui) -> R,
-) {
+    nav_items: &[(&str, bool)],
+) -> Option<usize> {
+    let mut clicked = None;
     egui::Panel::top("ns_app_header")
         .frame(
             Frame::new()
                 .fill(pal.header_bg)
-                .inner_margin(Margin::symmetric(20, 12)),
+                .inner_margin(Margin::symmetric(16, 10)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
-                let p = ui.painter();
-                let c = r.center();
-                p.circle_stroke(c, 13.0, Stroke::new(1.5_f32, pal.header_mint));
-                p.circle_stroke(c, 7.5, Stroke::new(1.3_f32, pal.header_mint));
-                p.circle_filled(c, 2.8, pal.header_mint);
-                p.line_segment(
-                    [c, c + Vec2::new(10.0, -9.0)],
-                    Stroke::new(1.8_f32, pal.header_mint),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(title)
-                        .size(20.0)
-                        .strong()
-                        .color(pal.header_fg),
-                );
-                ui.label(
-                    RichText::new(format!("v{version}"))
-                        .size(13.0)
-                        .color(pal.header_muted),
-                );
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    right_content,
-                );
-            });
+            let wide = ui.available_width() >= 680.0;
+            let tex = header_logo_texture(ui.ctx());
+            if wide {
+                ui.horizontal(|ui| {
+                    ui.image((tex.id(), Vec2::splat(30.0)));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(title)
+                            .size(20.0)
+                            .strong()
+                            .color(pal.header_fg),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{version}"))
+                            .size(13.0)
+                            .color(pal.header_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for (idx, &(label, selected)) in nav_items.iter().enumerate().rev() {
+                            if header_nav_button(ui, pal, label, selected) {
+                                clicked = Some(idx);
+                            }
+                        }
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.image((tex.id(), Vec2::splat(26.0)));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(title)
+                            .size(19.0)
+                            .strong()
+                            .color(pal.header_fg),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{version}"))
+                            .size(12.5)
+                            .color(pal.header_muted),
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, &(label, selected)) in nav_items.iter().enumerate() {
+                        if header_nav_button(ui, pal, label, selected) {
+                            clicked = Some(idx);
+                        }
+                    }
+                });
+            }
         });
+    clicked
 }
 
 pub fn header_nav_button(ui: &mut Ui, pal: &Palette, label: &str, selected: bool) -> bool {
@@ -234,31 +289,11 @@ pub fn header_nav_button(ui: &mut Ui, pal: &Palette, label: &str, selected: bool
     .clicked()
 }
 
-/// Простая программная иконка 64×64 (тёмно-синий фон, мятные кольца и узел).
+/// Иконка окна 64×64 из встроенного ресурса `assets/netsense-64.rgba`.
 pub fn render_app_icon() -> egui::IconData {
-    let size = 64usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let center = (size as f32 - 1.0) * 0.5;
-    for y in 0..size {
-        for x in 0..size {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let idx = (y * size + x) * 4;
-            if dist <= 30.0 {
-                // Тёмно-синий фон
-                let mut color = [25u8, 45, 68, 255];
-                // Мятные кольца и центр
-                if (dist - 22.0).abs() < 1.8 || (dist - 12.0).abs() < 1.6 || dist < 4.5 {
-                    color = [107, 238, 205, 255];
-                }
-                rgba[idx..idx + 4].copy_from_slice(&color);
-            }
-        }
-    }
     egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
+        rgba: APP_ICON_RGBA_64.to_vec(),
+        width: 64,
+        height: 64,
     }
 }

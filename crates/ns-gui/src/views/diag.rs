@@ -230,17 +230,28 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
         app.start_adapters_refresh(ui.ctx());
     }
 
-    // Боковая панель запуска
+    // Боковая панель запуска (адаптивная ширина, перенос без вылезания за границу)
+    let sidebar_default = (ui.available_width() * 0.30).clamp(240.0, 296.0);
     egui::Panel::left("diag_controls")
-        .exact_size(300.0)
-        .resizable(false)
-        .frame(Frame::new().fill(pal.surface).inner_margin(Margin::same(16)))
+        .default_size(sidebar_default)
+        .min_size(230.0)
+        .max_size(340.0)
+        .resizable(true)
+        .frame(Frame::new().fill(pal.surface).inner_margin(Margin::same(14)))
         .show(ui, |ui| {
+            let content_w = ui.available_width().max(180.0);
             ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_max_width(content_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     let running = app.is_diag_running();
-                    ui.label(RichText::new("Параметры проверки").size(18.0).strong().color(pal.ink));
+                    ui.label(
+                        RichText::new("Параметры проверки")
+                            .size(18.0)
+                            .strong()
+                            .color(pal.ink),
+                    );
                     ui.add_space(8.0);
 
                     ui.add_enabled_ui(!running, |ui| {
@@ -265,8 +276,8 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
                         });
 
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            caption(ui, pal, "Цель (необязательно кроме «Ресурс»)");
+                        ui.horizontal_wrapped(|ui| {
+                            caption(ui, pal, "Цель (обязательно для «Ресурс»)");
                             info_tooltip(
                                 ui,
                                 pal,
@@ -276,7 +287,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
                         ui.add(
                             egui::TextEdit::singleline(&mut app.target_input)
                                 .hint_text("example.com или https://...")
-                                .desired_width(f32::INFINITY)
+                                .desired_width(ui.available_width())
                                 .margin(Margin::symmetric(8, 6)),
                         );
                         if let Some(err) = &app.target_error {
@@ -322,7 +333,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
 
                         ui.add_space(8.0);
                         caption(ui, pal, "Режим");
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.selectable_value(&mut app.mode, RunMode::Quick, "Быстрый (30 с)");
                             ui.selectable_value(
                                 &mut app.mode,
@@ -332,7 +343,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
                         });
 
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut app.no_external, "Без внешних проверок");
                             info_tooltip(
                                 ui,
@@ -343,20 +354,16 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
                     });
 
                     ui.add_space(12.0);
+                    let btn_w = ui.available_width();
                     if running {
-                        if primary_action_button(
-                            ui,
-                            "Отменить проверку",
-                            pal.err,
-                            [ui.available_width(), 38.0],
-                        ) {
+                        if primary_action_button(ui, "Отменить проверку", pal.err, [btn_w, 38.0]) {
                             app.cancel_diagnostics();
                         }
                     } else if primary_action_button(
                         ui,
                         "Запустить диагностику",
                         pal.accent,
-                        [ui.available_width(), 38.0],
+                        [btn_w, 38.0],
                     ) {
                         app.start_diagnostics(ui.ctx());
                     }
@@ -370,53 +377,57 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
                 });
         });
 
-    // Основная область результатов
+    // Основная область результатов (строго слева направо с переносом, без right_to_left-переполнения)
     egui::CentralPanel::default()
         .frame(Frame::new().fill(pal.bg).inner_margin(Margin::same(16)))
         .show(ui, |ui| {
-            // Панель действий над отчётом
+            let panel_w = ui.available_width().max(240.0);
+            ui.set_max_width(panel_w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+            ui.label(
+                RichText::new("Диагностика")
+                    .size(20.0)
+                    .strong()
+                    .color(pal.ink),
+            );
+            ui.add_space(4.0);
+
+            // Адаптивная панель действий над отчётом (переносится на новую строку при сужении окна)
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Диагностика")
-                        .size(20.0)
-                        .strong()
-                        .color(pal.ink),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let has_report = app.last_report.is_some();
-                    ui.add_enabled_ui(has_report && !app.is_diag_running(), |ui| {
-                        if primary_action_button(ui, "Сохранить…", pal.accent, [110.0, 30.0])
-                            && let Some(doc) = app.last_report.clone()
-                        {
-                            let rec = app.last_recording.clone();
-                            app.export_report(
-                                frame,
-                                &doc,
-                                rec.as_ref(),
-                                app.anonymize,
-                                app.export_format,
-                            );
-                        }
-                        egui::ComboBox::from_id_salt("export_format_combo")
-                            .width(120.0)
-                            .selected_text(app.export_format.label_ru())
-                            .show_ui(ui, |ui| {
-                                for f in ExportFormat::ALL {
-                                    ui.selectable_value(&mut app.export_format, f, f.label_ru());
-                                }
-                            });
-                        if secondary_button(ui, pal, "Копировать", [98.0, 30.0])
-                            && let Some(doc) = app.last_report.clone()
-                        {
-                            app.copy_report_txt(ui.ctx(), &doc, app.anonymize);
-                        }
-                        if secondary_button(ui, pal, "Предпросмотр…", [126.0, 30.0]) {
-                            app.open_anonymization_preview();
-                        }
-                    });
-                    ui.checkbox(&mut app.anonymize, "Обезличить");
-                    ui.checkbox(&mut app.technical, "Технический вид");
+                let has_report = app.last_report.is_some();
+                ui.add_enabled_ui(has_report && !app.is_diag_running(), |ui| {
+                    if primary_action_button(ui, "Сохранить…", pal.accent, [108.0, 30.0])
+                        && let Some(doc) = app.last_report.clone()
+                    {
+                        let rec = app.last_recording.clone();
+                        app.export_report(
+                            frame,
+                            &doc,
+                            rec.as_ref(),
+                            app.anonymize,
+                            app.export_format,
+                        );
+                    }
+                    egui::ComboBox::from_id_salt("export_format_combo")
+                        .width(120.0)
+                        .selected_text(app.export_format.label_ru())
+                        .show_ui(ui, |ui| {
+                            for f in ExportFormat::ALL {
+                                ui.selectable_value(&mut app.export_format, f, f.label_ru());
+                            }
+                        });
+                    if secondary_button(ui, pal, "Копировать", [98.0, 30.0])
+                        && let Some(doc) = app.last_report.clone()
+                    {
+                        app.copy_report_txt(ui.ctx(), &doc, app.anonymize);
+                    }
+                    if secondary_button(ui, pal, "Предпросмотр…", [126.0, 30.0]) {
+                        app.open_anonymization_preview();
+                    }
                 });
+                ui.checkbox(&mut app.anonymize, "Обезличить");
+                ui.checkbox(&mut app.technical, "Технический вид");
             });
 
             if let Some((msg, is_err)) = &app.status_toast {
@@ -436,9 +447,13 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
             }
 
             ui.add_space(8.0);
+            let scroll_w = ui.available_width().max(220.0);
             ScrollArea::vertical()
                 .id_salt("diag_results_scroll")
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.set_max_width(scroll_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     if app.is_diag_running() {
                         card(ui, pal, |ui| {
                             let elapsed =

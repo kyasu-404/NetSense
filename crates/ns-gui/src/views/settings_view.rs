@@ -181,7 +181,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                         .color(pal.muted),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if primary_action_button(
                             ui,
                             "Сохранить настройки",

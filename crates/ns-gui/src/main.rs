@@ -14,7 +14,7 @@ use eframe::egui;
 use eframe::egui_wgpu;
 use eframe::wgpu;
 
-use crate::components::{app_header, header_nav_button, render_app_icon};
+use crate::components::{app_header, render_app_icon};
 use crate::settings::SettingsStore;
 use crate::state::{NetSenseApp, Tab};
 use crate::theme::{configure_style, palette_for};
@@ -79,19 +79,21 @@ impl NetSenseApp {
     pub fn render_ui(&mut self, ui: &mut egui::Ui, frame: Option<&eframe::Frame>) {
         let pal = palette_for(ui.ctx());
 
-        app_header(ui, &pal, "NetSense", env!("CARGO_PKG_VERSION"), |ui| {
-            let nav = [
-                (Tab::Settings, "Настройки"),
-                (Tab::Tools, "Инструменты"),
-                (Tab::Adapters, "Адаптеры"),
-                (Tab::Diagnostics, "Диагностика"),
-            ];
-            for (tab, label) in nav {
-                if header_nav_button(ui, &pal, label, self.tab == tab) {
-                    self.tab = tab;
-                }
-            }
-        });
+        let tabs = [
+            (Tab::Diagnostics, "Диагностика"),
+            (Tab::Adapters, "Адаптеры"),
+            (Tab::Tools, "Инструменты"),
+            (Tab::Settings, "Настройки"),
+        ];
+        let nav_items: [(&str, bool); 4] = [
+            (tabs[0].1, self.tab == tabs[0].0),
+            (tabs[1].1, self.tab == tabs[1].0),
+            (tabs[2].1, self.tab == tabs[2].0),
+            (tabs[3].1, self.tab == tabs[3].0),
+        ];
+        if let Some(idx) = app_header(ui, &pal, "NetSense", env!("CARGO_PKG_VERSION"), &nav_items) {
+            self.tab = tabs[idx].0;
+        }
 
         match self.tab {
             Tab::Diagnostics => views::diag::show(self, ui, &pal, frame),
@@ -327,6 +329,77 @@ mod tests {
                     "{fixture} ({mode:?}): missing '{token}' in rendered texts"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn narrow_720px_window_has_no_sidebar_central_overlap() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx, theme::ThemeMode::Dark);
+        let store = SettingsStore::load_from_path(
+            std::env::temp_dir().join("nonexistent_netsense_layout_test.json"),
+        );
+        let mut app = NetSenseApp::new(store, None, "test".to_owned());
+        app.adapters_loaded_once = true;
+        app.last_report = Some(load_fixture_report("T09"));
+        app.technical = true;
+
+        fn collect_positioned_text(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    out.push((t.galley.text().to_owned(), r));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        collect_positioned_text(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Два кадра, чтобы стабилизировались размеры панелей.
+        let mut positioned = Vec::new();
+        for _ in 0..2 {
+            positioned.clear();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720.0, 520.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_ui(ui, None);
+                },
+            );
+            for clipped in &output.shapes {
+                collect_positioned_text(&clipped.shape, &mut positioned);
+            }
+            output.textures_delta.clear();
+        }
+
+        // Ни один элемент центральной панели («Сохранить…», «Копировать», «Предпросмотр…»)
+        // не должен уезжать левее левой панели (x < 230.0).
+        for label in ["Сохранить…", "Копировать", "Предпросмотр…", "Обезличить"]
+        {
+            let rect = positioned
+                .iter()
+                .find(|(t, _)| t.contains(label))
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("label '{label}' not rendered at 720x520"));
+            assert!(
+                rect.left() >= 230.0,
+                "central panel widget '{label}' overlapped sidebar: left={}",
+                rect.left()
+            );
+            assert!(
+                rect.right() <= 720.5,
+                "central panel widget '{label}' overflowed right edge: right={}",
+                rect.right()
+            );
         }
     }
 }
