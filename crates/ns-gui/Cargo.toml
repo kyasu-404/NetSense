@@ -1,0 +1,22 @@
+[package]
+name = "ns-gui"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "netsense"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ns-model.workspace = true
+ns-platform.workspace = true
+ns-checks.workspace = true
+ns-runner.workspace = true
+ns-analysis.workspace = true
+ns-report.workspace = true
+ns-platform-windows.workspace = true

@@ -44,6 +44,29 @@ pub fn install_ctrl_c_handler(cancel: CancellationToken) {
     let _ = cancel;
 }
 
+pub fn show_gui_fallback_messagebox(reason: &str) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        use windows::core::PCWSTR;
+
+        let title = helpers::to_wide_null("NetSense — ошибка инициализации графики");
+        let text = helpers::to_wide_null(&format!(
+            "Не удалось создать окно графического интерфейса.\n\nПричина: {reason}\n\nИспользуйте консольную версию: netsense-cli.exe"
+        ));
+        let _ = unsafe {
+            MessageBoxW(
+                None,
+                PCWSTR(text.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    eprintln!("GUI fallback MessageBox: {reason}");
+}
+
 #[cfg(windows)]
 pub fn os_version_string() -> String {
     use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
