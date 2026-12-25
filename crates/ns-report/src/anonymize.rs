@@ -1,13 +1,53 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ns_model::{
-    AdapterKind, CheckResult, FilePath, HostName, Hypothesis, MacAddr, Observation, OsError,
+    AdapterKind, CheckResult, FilePath, HostName, Hypothesis, Luid, MacAddr, Observation, OsError,
     SensitiveIp, Ssid, TargetId, TargetSpec, UrlValue, UserName,
 };
 use ns_platform::{AdapterRecord, RecordedValue, RecordingFile, RequestKey, SystemData, url_host};
+use serde::{Deserialize, Serialize};
 
 use crate::model::ReportDocument;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplacementCategory {
+    Ip,
+    Mac,
+    Host,
+    Url,
+    Ssid,
+    User,
+    Path,
+    Adapter,
+    Device,
+    OsError,
+}
+
+impl ReplacementCategory {
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            Self::Ip => "IP-адрес",
+            Self::Mac => "MAC-адрес",
+            Self::Host => "Имя узла",
+            Self::Url => "URL",
+            Self::Ssid => "Wi-Fi SSID",
+            Self::User => "Пользователь",
+            Self::Path => "Путь / ресурс",
+            Self::Adapter => "Адаптер",
+            Self::Device => "Устройство",
+            Self::OsError => "Ошибка API",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ReplacementEntry {
+    pub category: ReplacementCategory,
+    pub original: String,
+    pub anonymized: String,
+}
 
 const DEFAULT_CONTROL_HOSTS: &[&str] = &[
     "www.msftconnecttest.com",
@@ -108,6 +148,8 @@ pub struct Anonymizer {
     users: HashMap<String, String>,
     paths: HashMap<String, String>,
     adapter_counters: HashMap<AdapterKind, usize>,
+    adapters_by_luid: HashMap<Luid, String>,
+    replacements: BTreeSet<(ReplacementCategory, String, String)>,
 }
 
 impl Anonymizer {
@@ -115,14 +157,41 @@ impl Anonymizer {
         Self::default()
     }
 
+    fn record_replacement(
+        &mut self,
+        category: ReplacementCategory,
+        original: &str,
+        anonymized: &str,
+    ) {
+        if !original.is_empty() && original != anonymized {
+            self.replacements
+                .insert((category, original.to_owned(), anonymized.to_owned()));
+        }
+    }
+
+    pub fn replacements(&self) -> Vec<ReplacementEntry> {
+        self.replacements
+            .iter()
+            .map(|(category, original, anonymized)| ReplacementEntry {
+                category: *category,
+                original: original.clone(),
+                anonymized: anonymized.clone(),
+            })
+            .collect()
+    }
+
     pub fn anonymize_ip(&mut self, ip: IpAddr) -> IpAddr {
         if is_preserved_ip(ip) {
             return ip;
         }
-        match ip {
+        let out = match ip {
             IpAddr::V4(v4) => IpAddr::V4(self.anonymize_v4(v4)),
             IpAddr::V6(v6) => IpAddr::V6(self.anonymize_v6(v6)),
+        };
+        if out != ip {
+            self.record_replacement(ReplacementCategory::Ip, &ip.to_string(), &out.to_string());
         }
+        out
     }
 
     fn anonymize_v4(&mut self, v4: Ipv4Addr) -> Ipv4Addr {
@@ -190,6 +259,7 @@ impl Anonymizer {
             .entry(mac.0.to_ascii_uppercase())
             .or_insert_with(|| format!("MAC-{next}"))
             .clone();
+        self.record_replacement(ReplacementCategory::Mac, &mac.0, &label);
         MacAddr(label)
     }
 
@@ -207,6 +277,7 @@ impl Anonymizer {
             .entry(key)
             .or_insert_with(|| format!("host-{next}"))
             .clone();
+        self.record_replacement(ReplacementCategory::Host, &host.0, &label);
         HostName(label)
     }
 
@@ -217,6 +288,7 @@ impl Anonymizer {
             .entry(ssid.0.clone())
             .or_insert_with(|| format!("SSID-{next}"))
             .clone();
+        self.record_replacement(ReplacementCategory::Ssid, &ssid.0, &label);
         Ssid(label)
     }
 
@@ -227,6 +299,7 @@ impl Anonymizer {
             .entry(user.0.clone())
             .or_insert_with(|| format!("USER-{next}"))
             .clone();
+        self.record_replacement(ReplacementCategory::User, &user.0, &label);
         UserName(label)
     }
 
@@ -237,6 +310,7 @@ impl Anonymizer {
             .entry(path.0.clone())
             .or_insert_with(|| format!("PATH-{next}"))
             .clone();
+        self.record_replacement(ReplacementCategory::Path, &path.0, &label);
         FilePath(label)
     }
 
@@ -252,6 +326,7 @@ impl Anonymizer {
             ("http://", r)
         } else {
             let p = self.anonymize_path(&FilePath(url.0.clone()));
+            self.record_replacement(ReplacementCategory::Url, &url.0, &p.0);
             return UrlValue(p.0);
         };
         let (authority, path_part) = match rest.find(['/', '?', '#']) {
@@ -274,7 +349,9 @@ impl Anonymizer {
                 self.anonymize_path(&FilePath(path_part.to_owned())).0
             )
         };
-        UrlValue(format!("{scheme}{new_auth}{new_path}"))
+        let out = format!("{scheme}{new_auth}{new_path}");
+        self.record_replacement(ReplacementCategory::Url, &url.0, &out);
+        UrlValue(out)
     }
 
     pub fn anonymize_target_spec(&mut self, tgt: &mut TargetSpec) {
@@ -310,18 +387,28 @@ impl Anonymizer {
     }
 
     fn anonymize_adapter(&mut self, a: &mut AdapterRecord) {
-        let count = {
-            let e = self.adapter_counters.entry(a.kind).or_insert(0);
-            *e += 1;
-            *e
+        let label = if let Some(existing) = self.adapters_by_luid.get(&a.luid) {
+            existing.clone()
+        } else {
+            let count = {
+                let e = self.adapter_counters.entry(a.kind).or_insert(0);
+                *e += 1;
+                *e
+            };
+            let new_label = match a.kind {
+                AdapterKind::Physical => format!("Физический-{count}"),
+                AdapterKind::Virtual => format!("Виртуальный-{count}"),
+                AdapterKind::Vpn => format!("VPN-{count}"),
+                AdapterKind::Loopback => format!("Loopback-{count}"),
+                AdapterKind::Other => format!("Адаптер-{count}"),
+            };
+            self.adapters_by_luid.insert(a.luid, new_label.clone());
+            new_label
         };
-        let label = match a.kind {
-            AdapterKind::Physical => format!("Физический-{count}"),
-            AdapterKind::Virtual => format!("Виртуальный-{count}"),
-            AdapterKind::Vpn => format!("VPN-{count}"),
-            AdapterKind::Loopback => format!("Loopback-{count}"),
-            AdapterKind::Other => format!("Адаптер-{count}"),
-        };
+        let orig_friendly = a.friendly_name.clone();
+        let orig_desc = a.description.clone();
+        self.record_replacement(ReplacementCategory::Adapter, &orig_friendly, &label);
+        self.record_replacement(ReplacementCategory::Adapter, &orig_desc, &label);
         a.friendly_name = label.clone();
         a.description = label;
         a.mac = a.mac.as_ref().map(|m| self.anonymize_mac(m));
@@ -338,9 +425,12 @@ impl Anonymizer {
         }
     }
 
-    fn anonymize_os_error(err: &mut OsError) {
+    fn anonymize_os_error(&mut self, err: &mut OsError) {
         // Оставляем только код и категорию, убирая потенциальный свободный текст.
-        err.api = format!("{:?}", err.kind);
+        let orig = err.api.clone();
+        let new_api = format!("{:?}", err.kind);
+        self.record_replacement(ReplacementCategory::OsError, &orig, &new_api);
+        err.api = new_api;
     }
 
     fn anonymize_result(&mut self, r: &mut CheckResult) {
@@ -353,7 +443,7 @@ impl Anonymizer {
         r.path.remote = r.path.remote.map(|ip| self.anonymize_sensitive_ip(ip));
         r.path.next_hop = r.path.next_hop.map(|ip| self.anonymize_sensitive_ip(ip));
         if let Some(err) = &mut r.os_error {
-            Self::anonymize_os_error(err);
+            self.anonymize_os_error(err);
         }
 
         match &mut r.observation {
@@ -562,9 +652,26 @@ impl Anonymizer {
                 RecordedValue::SystemData(data) => match data {
                     SystemData::DeviceStates { devices, .. } => {
                         for (i, d) in devices.iter_mut().enumerate() {
-                            d.instance_id = format!("DEV-{}", i + 1);
-                            d.friendly_name = format!("Устройство-{}", i + 1);
-                            d.device_desc = format!("Устройство-{}", i + 1);
+                            let new_id = format!("DEV-{}", i + 1);
+                            let new_name = format!("Устройство-{}", i + 1);
+                            self.record_replacement(
+                                ReplacementCategory::Device,
+                                &d.instance_id,
+                                &new_id,
+                            );
+                            self.record_replacement(
+                                ReplacementCategory::Device,
+                                &d.friendly_name,
+                                &new_name,
+                            );
+                            self.record_replacement(
+                                ReplacementCategory::Device,
+                                &d.device_desc,
+                                &new_name,
+                            );
+                            d.instance_id = new_id;
+                            d.friendly_name = new_name.clone();
+                            d.device_desc = new_name;
                         }
                     }
                     SystemData::Wifi { ssid, .. } => {
@@ -584,7 +691,7 @@ impl Anonymizer {
                     }
                     _ => {}
                 },
-                RecordedValue::Err(e) => Self::anonymize_os_error(e),
+                RecordedValue::Err(e) => self.anonymize_os_error(e),
                 RecordedValue::Luid(_) => {}
             }
         }

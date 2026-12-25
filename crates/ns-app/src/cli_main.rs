@@ -13,12 +13,23 @@ use ns_platform::{
     ReplayPlatform, Route, SystemData, SystemQuery,
 };
 use ns_platform_windows::{WindowsPlatform, install_ctrl_c_handler, os_version_string};
-use ns_report::{Anonymizer, OsMeta, ReportDocument, render_json, render_txt};
+use ns_report::{
+    Anonymizer, OsMeta, ReportDocument, build_anonymization_preview,
+    build_anonymization_preview_with_recording, render_html, render_html_with_preview, render_json,
+    render_preview_json, render_preview_txt, render_txt,
+};
 use ns_runner::{RunnerOptions, run_diagnostics};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum OutputFormat {
+    Txt,
+    Json,
+    Html,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum AdaptersFormat {
     Txt,
     Json,
 }
@@ -46,7 +57,7 @@ impl From<ScenarioArg> for Scenario {
 #[command(
     name = "netsense-cli",
     version,
-    about = "NetSense CLI — портативная диагностика сети (версия ядра 0.1 / M3)",
+    about = "NetSense CLI — портативная диагностика сети (версия ядра 0.1 / M4)",
     after_help = "Коды выхода:\n  0 — доступность подтверждена\n  1 — обнаружены проблемы\n  2 — недостаточно данных\n  3 — неверные аргументы\n  4 — внутренняя ошибка"
 )]
 struct Cli {
@@ -79,6 +90,9 @@ enum Command {
         /// Обезличить отчёт (и файл --record, если задан)
         #[arg(long)]
         anonymize: bool,
+        /// Показать предпросмотр обезличивания (таблица замен + примечание)
+        #[arg(long)]
+        preview_anonymize: bool,
         /// Сохранить запись ответов ОС в JSON для replay
         #[arg(long)]
         record: Option<PathBuf>,
@@ -88,8 +102,8 @@ enum Command {
     },
     /// Список сетевых адаптеров, отключённых устройств (C03) и маршрутов (C04)
     Adapters {
-        #[arg(long, value_enum, default_value_t = OutputFormat::Txt)]
-        format: OutputFormat,
+        #[arg(long, value_enum, default_value_t = AdaptersFormat::Txt)]
+        format: AdaptersFormat,
         /// Показать также loopback и NDIS-фильтры
         #[arg(long)]
         all: bool,
@@ -103,6 +117,9 @@ enum Command {
         out: Option<PathBuf>,
         #[arg(long)]
         anonymize: bool,
+        /// Показать предпросмотр обезличивания (таблица замен + примечание)
+        #[arg(long)]
+        preview_anonymize: bool,
         #[arg(long)]
         technical: bool,
     },
@@ -323,6 +340,18 @@ fn status_exit_code(status: ns_model::OverallStatus) -> i32 {
     }
 }
 
+fn write_output_text(text: String, out: Option<PathBuf>, status: ns_model::OverallStatus) -> i32 {
+    if let Some(path) = out {
+        if let Err(e) = std::fs::write(&path, &text) {
+            eprintln!("Не удалось записать {}: {e}", path.display());
+            return 4;
+        }
+    } else {
+        print!("{text}");
+    }
+    status_exit_code(status)
+}
+
 fn write_report(
     doc: &ReportDocument,
     format: OutputFormat,
@@ -338,16 +367,29 @@ fn write_report(
                 return 4;
             }
         },
+        OutputFormat::Html => render_html(doc, technical),
     };
-    if let Some(path) = out {
-        if let Err(e) = std::fs::write(&path, &text) {
-            eprintln!("Не удалось записать {}: {e}", path.display());
-            return 4;
-        }
-    } else {
-        print!("{text}");
-    }
-    status_exit_code(doc.status)
+    write_output_text(text, out, doc.status)
+}
+
+fn write_preview(
+    preview: &ns_report::AnonymizationPreview,
+    format: OutputFormat,
+    out: Option<PathBuf>,
+    technical: bool,
+) -> i32 {
+    let text = match format {
+        OutputFormat::Txt => render_preview_txt(preview),
+        OutputFormat::Json => match render_preview_json(preview) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("Ошибка сериализации JSON: {e}");
+                return 4;
+            }
+        },
+        OutputFormat::Html => render_html_with_preview(preview, technical),
+    };
+    write_output_text(text, out, preview.anonymized_report.status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -360,6 +402,7 @@ fn cmd_diag(
     format: OutputFormat,
     out: Option<PathBuf>,
     anonymize: bool,
+    preview_anonymize: bool,
     record: Option<PathBuf>,
     technical: bool,
 ) -> i32 {
@@ -454,6 +497,29 @@ fn cmd_diag(
         diagnosis,
     );
 
+    if preview_anonymize {
+        let (preview, anon_rec) =
+            build_anonymization_preview_with_recording(&doc, maybe_rec.as_ref());
+        if let Some(rec_path) = record {
+            let to_save = if anonymize { anon_rec } else { maybe_rec };
+            if let Some(exported) = to_save {
+                match exported.to_json_pretty() {
+                    Ok(json) => {
+                        if let Err(e) = std::fs::write(&rec_path, json) {
+                            eprintln!("Не удалось записать {}: {e}", rec_path.display());
+                            return 4;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Ошибка сериализации записи: {e}");
+                        return 4;
+                    }
+                }
+            }
+        }
+        return write_preview(&preview, format, out, technical);
+    }
+
     let mut anonymizer = Anonymizer::new();
     if anonymize {
         anonymizer.anonymize_report(&mut doc);
@@ -480,7 +546,7 @@ fn cmd_diag(
     write_report(&doc, format, out, technical)
 }
 
-fn cmd_adapters(format: OutputFormat, show_all: bool) -> i32 {
+fn cmd_adapters(format: AdaptersFormat, show_all: bool) -> i32 {
     let platform = WindowsPlatform::new();
     let cx = OpCtx::with_timeout(Duration::from_secs(5), CancellationToken::new());
 
@@ -547,8 +613,8 @@ fn cmd_adapters(format: OutputFormat, show_all: bool) -> i32 {
     };
 
     match format {
-        OutputFormat::Txt => print!("{}", render_adapters_txt(&out)),
-        OutputFormat::Json => match serde_json::to_string_pretty(&out) {
+        AdaptersFormat::Txt => print!("{}", render_adapters_txt(&out)),
+        AdaptersFormat::Json => match serde_json::to_string_pretty(&out) {
             Ok(j) => println!("{j}"),
             Err(e) => {
                 eprintln!("Ошибка сериализации JSON: {e}");
@@ -564,6 +630,7 @@ fn cmd_replay(
     format: OutputFormat,
     out: Option<PathBuf>,
     anonymize: bool,
+    preview_anonymize: bool,
     technical: bool,
 ) -> i32 {
     let raw = match std::fs::read_to_string(&file) {
@@ -615,6 +682,10 @@ fn cmd_replay(
         .results
         .iter()
         .any(|r| matches!(r.observation, Observation::None));
+    if preview_anonymize {
+        let preview = build_anonymization_preview(&doc);
+        return write_preview(&preview, format, out, technical);
+    }
     if anonymize {
         Anonymizer::new().anonymize_report(&mut doc);
     }
@@ -634,6 +705,7 @@ fn main() {
             format,
             out,
             anonymize,
+            preview_anonymize,
             record,
             technical,
         } => cmd_diag(
@@ -645,6 +717,7 @@ fn main() {
             format,
             out,
             anonymize,
+            preview_anonymize,
             record,
             technical,
         ),
@@ -654,8 +727,9 @@ fn main() {
             format,
             out,
             anonymize,
+            preview_anonymize,
             technical,
-        } => cmd_replay(file, format, out, anonymize, technical),
+        } => cmd_replay(file, format, out, anonymize, preview_anonymize, technical),
     };
     std::process::exit(code);
 }

@@ -34,8 +34,13 @@
 | M3-03 | Сбор обезличенных `--record` фикстур реальных отказов | На тестовых ПК/VM (выдернутый кабель, выключенный DHCP, неверный DNS, конфликт VPN, captive portal): `netsense-cli.exe diag --scenario ... --record case.json --anonymize` | Анонимизированные записи проверены вручную на отсутствие ПДн и добавлены в `fixtures/` до этапа M5 | `NOT_VERIFIED` |
 | M3-04 | Linux `cargo test` для переносимых крейтов (включая `ns-report`) | Запустить `cargo test -p ns-model -p ns-platform -p ns-checks -p ns-runner -p ns-analysis -p ns-report` на Ubuntu CI (этап M7) | Все тесты зелёные (в локальном WSL2 Debian не установлен `cargo`) | `NOT_VERIFIED` |
 
-## Предстоящие ручные проверки из раздела 14 (этапы M4–M6)
+## Чек-лист этапа M4 (HTML-отчёт и предпросмотр обезличивания)
+
+| ID | Проверка | Команда / как проверить | Ожидаемый результат | Статус |
+|---|---|---|---|---|
+| M4-01 | Визуальная проверка офлайн HTML-отчёта и предпросмотра обезличивания | `netsense-cli.exe diag --scenario internet --format html --out report.html` и `--preview-anonymize --format html --out preview.html`, открыть в Edge/Chrome без сети | Корректная кириллица, светлая и тёмная темы, читаемая печать (`Ctrl+P`), раскрытие `<details>` без JS, отсутствие внешних запросов в DevTools Network, понятная таблица замен в предпросмотре | `NOT_VERIFIED` |
+
+## Предстоящие ручные проверки из раздела 14 (этапы M5–M6)
 - Wi-Fi на Windows 11 24H2+ с включённым и выключенным разрешением на расположение (C14, M6).
-- Проверка HTML-отчёта и предпросмотра обезличивания в браузере (M4).
 - Проверка GUI `eframe`/`wgpu` (M5).
 

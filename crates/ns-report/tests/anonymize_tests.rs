@@ -12,7 +12,7 @@ use ns_platform::{
     AdapterRecord, AddressEntry, CancellationToken, DeviceStateRecord, Inventory, RecordedEntry,
     RecordedValue, RecordingFile, ReplayPlatform, RequestKey, SystemData, SystemQuery,
 };
-use ns_report::{Anonymizer, OsMeta, ReportDocument, render_json, render_txt};
+use ns_report::{Anonymizer, OsMeta, ReportDocument, render_html, render_json, render_txt};
 use ns_runner::{RunnerOptions, run_diagnostics};
 
 fn ipv4(s: &str) -> Ipv4Addr {
@@ -253,8 +253,18 @@ fn canaries_never_leak_into_anonymized_report_or_recording() {
     anon.anonymize_recording(&mut rec);
 
     assert!(doc.anonymized);
+    assert_eq!(doc.interfaces[0].friendly_name, "Физический-1");
+    if let RecordedValue::Inventory(inv) = &rec.entries[0].value {
+        assert_eq!(
+            inv.adapters[0].friendly_name,
+            doc.interfaces[0].friendly_name
+        );
+    } else {
+        panic!("expected inventory entry");
+    }
     let report_json = render_json(&doc).unwrap();
     let report_txt = render_txt(&doc, true);
+    let report_html = render_html(&doc, true);
     let rec_json = rec.to_json_pretty().unwrap();
 
     for canary in [
@@ -284,6 +294,10 @@ fn canaries_never_leak_into_anonymized_report_or_recording() {
         assert!(
             !report_txt.contains(canary),
             "canary leaked into report TXT: {canary}"
+        );
+        assert!(
+            !report_html.contains(canary),
+            "canary leaked into report HTML: {canary}"
         );
         assert!(
             !rec_json.contains(canary),

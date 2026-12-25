@@ -35,10 +35,14 @@ pub fn render_txt(doc: &ReportDocument, technical: bool) -> String {
         if doc.anonymized { "да" } else { "нет" }
     ));
     s.push_str(&format!("Статус: {}\n", ru(status_key(doc.status))));
-    s.push_str(&format!(
-        "Уровень доступности: {}\n",
-        ru(reach_key(doc.reach))
-    ));
+    if !doc.targets.is_empty() {
+        let targets: Vec<String> = doc.targets.iter().map(|t| t.target_id()).collect();
+        s.push_str(&format!("Цели: {}\n", targets.join(", ")));
+        s.push_str(&format!(
+            "Уровень доступности: {}\n",
+            ru(reach_key(doc.reach))
+        ));
+    }
 
     let active: Vec<_> = doc
         .hypotheses
