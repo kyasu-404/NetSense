@@ -7,14 +7,13 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ns_analysis::analyze;
-use ns_model::{
-    AdapterKind, DiagnosisReport, HypothesisState, MsgKey, OverallStatus, ReachLevel, ru,
-};
+use ns_model::{AdapterKind, DiagConfig, Luid, Observation, RunMode, Scenario, TargetSpec};
 use ns_platform::{
-    AdapterRecord, CancellationToken, DeviceStateRecord, OpCtx, Platform, ReplayPlatform, Route,
-    SystemData, SystemQuery,
+    AdapterRecord, CancellationToken, DeviceStateRecord, OpCtx, Platform, RecordingPlatform,
+    ReplayPlatform, Route, SystemData, SystemQuery,
 };
-use ns_platform_windows::WindowsPlatform;
+use ns_platform_windows::{WindowsPlatform, install_ctrl_c_handler, os_version_string};
+use ns_report::{Anonymizer, OsMeta, ReportDocument, render_json, render_txt};
 use ns_runner::{RunnerOptions, run_diagnostics};
 use serde::Serialize;
 
@@ -24,11 +23,30 @@ enum OutputFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ScenarioArg {
+    Internet,
+    Lan,
+    Resource,
+    Vpn,
+}
+
+impl From<ScenarioArg> for Scenario {
+    fn from(s: ScenarioArg) -> Self {
+        match s {
+            ScenarioArg::Internet => Self::Internet,
+            ScenarioArg::Lan => Self::Lan,
+            ScenarioArg::Resource => Self::Resource,
+            ScenarioArg::Vpn => Self::Vpn,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "netsense-cli",
     version,
-    about = "NetSense CLI — портативная диагностика сети (M2: adapters, replay)",
+    about = "NetSense CLI — портативная диагностика сети (версия ядра 0.1 / M3)",
     after_help = "Коды выхода:\n  0 — доступность подтверждена\n  1 — обнаружены проблемы\n  2 — недостаточно данных\n  3 — неверные аргументы\n  4 — внутренняя ошибка"
 )]
 struct Cli {
@@ -38,6 +56,36 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Запустить диагностику сети
+    Diag {
+        #[arg(long, value_enum)]
+        scenario: ScenarioArg,
+        /// Цель: HOST | HOST:PORT | URL | \\SERVER\SHARE
+        #[arg(long)]
+        target: Option<String>,
+        /// Адаптер: имя или LUID (десятичный либо 0x...)
+        #[arg(long)]
+        adapter: Option<String>,
+        /// Расширенный режим (лимит 120 с)
+        #[arg(long)]
+        extended: bool,
+        /// Не отправлять внешние диагностические проверки
+        #[arg(long)]
+        no_external: bool,
+        #[arg(long, value_enum, default_value_t = OutputFormat::Txt)]
+        format: OutputFormat,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Обезличить отчёт (и файл --record, если задан)
+        #[arg(long)]
+        anonymize: bool,
+        /// Сохранить запись ответов ОС в JSON для replay
+        #[arg(long)]
+        record: Option<PathBuf>,
+        /// Технический вид отчёта
+        #[arg(long)]
+        technical: bool,
+    },
     /// Список сетевых адаптеров, отключённых устройств (C03) и маршрутов (C04)
     Adapters {
         #[arg(long, value_enum, default_value_t = OutputFormat::Txt)]
@@ -48,13 +96,15 @@ enum Command {
     },
     /// Воспроизвести ранее сохранённую запись диагностики
     Replay {
-        /// Путь к JSON-файлу записи
         file: PathBuf,
         #[arg(long, value_enum, default_value_t = OutputFormat::Txt)]
         format: OutputFormat,
-        /// Сохранить отчёт в файл вместо stdout
         #[arg(long)]
         out: Option<PathBuf>,
+        #[arg(long)]
+        anonymize: bool,
+        #[arg(long)]
+        technical: bool,
     },
 }
 
@@ -242,53 +292,192 @@ fn render_adapters_txt(out: &AdaptersOutput) -> String {
     s
 }
 
-fn render_diagnosis_txt(rep: &DiagnosisReport) -> String {
-    let mut s = String::new();
-    let status_key = match rep.status {
-        OverallStatus::Confirmed => MsgKey::StatusConfirmed,
-        OverallStatus::ProblemsFound => MsgKey::StatusProblemsFound,
-        OverallStatus::InsufficientData => MsgKey::StatusInsufficientData,
-    };
-    let reach_key = match rep.reach {
-        ReachLevel::None => MsgKey::ReachNone,
-        ReachLevel::Host => MsgKey::ReachHost,
-        ReachLevel::Service => MsgKey::ReachService,
-        ReachLevel::Resource => MsgKey::ReachResource,
-    };
-    s.push_str(&format!("Статус: {}\n", ru(status_key)));
-    s.push_str(&format!("Уровень доступности: {}\n", ru(reach_key)));
-
-    let active: Vec<_> = rep
-        .hypotheses
+fn parse_adapter_arg(raw: &str, adapters: &[AdapterRecord]) -> Option<Luid> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        && let Ok(val) = u64::from_str_radix(hex, 16)
+    {
+        return Some(Luid(val));
+    }
+    if let Ok(val) = trimmed.parse::<u64>() {
+        return Some(Luid(val));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    adapters
         .iter()
-        .filter(|h| h.state == HypothesisState::Active)
+        .find(|a| {
+            !a.is_ndis_filter
+                && (a.friendly_name.to_ascii_lowercase() == lower
+                    || a.description.to_ascii_lowercase() == lower)
+        })
+        .map(|a| a.luid)
+}
+
+fn status_exit_code(status: ns_model::OverallStatus) -> i32 {
+    match status {
+        ns_model::OverallStatus::Confirmed => 0,
+        ns_model::OverallStatus::ProblemsFound => 1,
+        ns_model::OverallStatus::InsufficientData => 2,
+    }
+}
+
+fn write_report(
+    doc: &ReportDocument,
+    format: OutputFormat,
+    out: Option<PathBuf>,
+    technical: bool,
+) -> i32 {
+    let text = match format {
+        OutputFormat::Txt => render_txt(doc, technical),
+        OutputFormat::Json => match render_json(doc) {
+            Ok(j) => j,
+            Err(e) => {
+                eprintln!("Ошибка сериализации JSON: {e}");
+                return 4;
+            }
+        },
+    };
+    if let Some(path) = out {
+        if let Err(e) = std::fs::write(&path, &text) {
+            eprintln!("Не удалось записать {}: {e}", path.display());
+            return 4;
+        }
+    } else {
+        print!("{text}");
+    }
+    status_exit_code(doc.status)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_diag(
+    scenario: ScenarioArg,
+    target_raw: Option<String>,
+    adapter_raw: Option<String>,
+    extended: bool,
+    no_external: bool,
+    format: OutputFormat,
+    out: Option<PathBuf>,
+    anonymize: bool,
+    record: Option<PathBuf>,
+    technical: bool,
+) -> i32 {
+    let mut cfg = DiagConfig::default_for(scenario.into());
+    if extended {
+        cfg.mode = RunMode::Extended;
+    }
+    if no_external {
+        cfg.no_external = true;
+    }
+    if let Some(t) = target_raw {
+        match TargetSpec::parse(&t) {
+            Ok(spec) => cfg.target = Some(spec),
+            Err(e) => {
+                eprintln!("Неверная цель '{t}': {e}");
+                return 3;
+            }
+        }
+    }
+
+    let win = WindowsPlatform::new();
+    let cancel = CancellationToken::new();
+    install_ctrl_c_handler(cancel.clone());
+
+    let pre_cx = OpCtx::with_timeout(Duration::from_secs(3), cancel.clone());
+    let pre_inv = match win.inventory(&pre_cx) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("Ошибка чтения адаптеров ({}, code={})", e.api, e.code);
+            return 4;
+        }
+    };
+    if let Some(a) = adapter_raw {
+        match parse_adapter_arg(&a, &pre_inv.adapters) {
+            Some(luid) => cfg.selected_adapter = Some(luid),
+            None => {
+                eprintln!("Адаптер '{a}' не найден");
+                return 3;
+            }
+        }
+    }
+
+    let interfaces: Vec<AdapterRecord> = pre_inv
+        .adapters
+        .into_iter()
+        .filter(|a| !a.is_ndis_filter && a.kind != AdapterKind::Loopback)
         .collect();
-    if !active.is_empty() {
-        s.push_str("\nАктивные гипотезы:\n");
-        for h in active {
-            s.push_str(&format!(
-                "  - {:?} ({:?}, {:?}): {} — {}\n",
-                h.id,
-                h.confidence,
-                h.layer,
-                ru(h.title),
-                ru(h.advice)
-            ));
+
+    let (run, maybe_rec) = if record.is_some() {
+        let rec_plat = Arc::new(RecordingPlatform::new(win, cfg.clone()));
+        let r = run_diagnostics(
+            Arc::clone(&rec_plat),
+            &cfg,
+            cancel,
+            RunnerOptions::default(),
+            |_| {},
+        );
+        let exported = rec_plat.export();
+        (r, Some(exported))
+    } else {
+        let r = run_diagnostics(
+            Arc::new(win),
+            &cfg,
+            cancel,
+            RunnerOptions::default(),
+            |_| {},
+        );
+        (r, None)
+    };
+
+    let diagnosis = analyze(
+        &run.results,
+        &cfg,
+        run.reach,
+        run.cancelled,
+        run.limitations,
+        run.policy_violations,
+    );
+
+    let mut doc = ReportDocument::from_diagnosis(
+        env!("CARGO_PKG_VERSION"),
+        OsMeta {
+            name: std::env::consts::OS.to_owned(),
+            version: os_version_string(),
+            arch: std::env::consts::ARCH.to_owned(),
+        },
+        cfg.scenario,
+        cfg.mode,
+        cfg.target.clone(),
+        interfaces,
+        run.results,
+        diagnosis,
+    );
+
+    let mut anonymizer = Anonymizer::new();
+    if anonymize {
+        anonymizer.anonymize_report(&mut doc);
+    }
+
+    if let (Some(rec_path), Some(mut exported)) = (record, maybe_rec) {
+        if anonymize {
+            anonymizer.anonymize_recording(&mut exported);
+        }
+        match exported.to_json_pretty() {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&rec_path, json) {
+                    eprintln!("Не удалось записать {}: {e}", rec_path.display());
+                    return 4;
+                }
+            }
+            Err(e) => {
+                eprintln!("Ошибка сериализации записи: {e}");
+                return 4;
+            }
         }
     }
-    if !rep.limitations.is_empty() {
-        s.push_str("\nОграничения и оговорки:\n");
-        for l in &rep.limitations {
-            s.push_str(&format!("  - {}\n", ru(*l)));
-        }
-    }
-    if !rep.not_checked.is_empty() {
-        s.push_str("\nНе проверено:\n");
-        for nc in &rep.not_checked {
-            s.push_str(&format!("  - {}\n", ru(*nc)));
-        }
-    }
-    s
+
+    write_report(&doc, format, out, technical)
 }
 
 fn cmd_adapters(format: OutputFormat, show_all: bool) -> i32 {
@@ -370,7 +559,13 @@ fn cmd_adapters(format: OutputFormat, show_all: bool) -> i32 {
     0
 }
 
-fn cmd_replay(file: PathBuf, format: OutputFormat, out: Option<PathBuf>) -> i32 {
+fn cmd_replay(
+    file: PathBuf,
+    format: OutputFormat,
+    out: Option<PathBuf>,
+    anonymize: bool,
+    technical: bool,
+) -> i32 {
     let raw = match std::fs::read_to_string(&file) {
         Ok(s) => s,
         Err(e) => {
@@ -401,38 +596,66 @@ fn cmd_replay(file: PathBuf, format: OutputFormat, out: Option<PathBuf>) -> i32 
         run.policy_violations,
     );
 
-    let text = match format {
-        OutputFormat::Txt => render_diagnosis_txt(&rep),
-        OutputFormat::Json => match serde_json::to_string_pretty(&rep) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("Ошибка сериализации JSON: {e}");
-                return 4;
-            }
+    let mut doc = ReportDocument::from_diagnosis(
+        env!("CARGO_PKG_VERSION"),
+        OsMeta {
+            name: "replay".to_owned(),
+            version: "record".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
         },
-    };
-
-    if let Some(path) = out {
-        if let Err(e) = std::fs::write(&path, &text) {
-            eprintln!("Не удалось записать {}: {e}", path.display());
-            return 4;
-        }
-    } else {
-        print!("{text}");
+        cfg.scenario,
+        cfg.mode,
+        cfg.target.clone(),
+        vec![],
+        run.results,
+        rep,
+    );
+    // Убедимся, что unused warning для Observation не возникает
+    let _ = doc
+        .results
+        .iter()
+        .any(|r| matches!(r.observation, Observation::None));
+    if anonymize {
+        Anonymizer::new().anonymize_report(&mut doc);
     }
 
-    match rep.status {
-        OverallStatus::Confirmed => 0,
-        OverallStatus::ProblemsFound => 1,
-        OverallStatus::InsufficientData => 2,
-    }
+    write_report(&doc, format, out, technical)
 }
 
 fn main() {
     let cli = Cli::parse();
     let code = match cli.command {
+        Command::Diag {
+            scenario,
+            target,
+            adapter,
+            extended,
+            no_external,
+            format,
+            out,
+            anonymize,
+            record,
+            technical,
+        } => cmd_diag(
+            scenario,
+            target,
+            adapter,
+            extended,
+            no_external,
+            format,
+            out,
+            anonymize,
+            record,
+            technical,
+        ),
         Command::Adapters { format, all } => cmd_adapters(format, all),
-        Command::Replay { file, format, out } => cmd_replay(file, format, out),
+        Command::Replay {
+            file,
+            format,
+            out,
+            anonymize,
+            technical,
+        } => cmd_replay(file, format, out, anonymize, technical),
     };
     std::process::exit(code);
 }

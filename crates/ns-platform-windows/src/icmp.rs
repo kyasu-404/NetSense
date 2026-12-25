@@ -1,0 +1,229 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use ns_model::{OsError, OsErrorKind, SensitiveIp};
+use ns_platform::{IcmpReply, IcmpRequest, OpCtx};
+use windows::Win32::Foundation::GetLastError;
+use windows::Win32::NetworkManagement::IpHelper::{
+    ICMP_ECHO_REPLY, ICMPV6_ECHO_REPLY_LH, IP_FLAG_DF, IP_OPTION_INFORMATION, IP_PACKET_TOO_BIG,
+    IP_SUCCESS, Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
+};
+use windows::Win32::Networking::WinSock::{AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6};
+
+use crate::inventory::collect_adapters;
+
+pub fn icmp_echo(req: IcmpRequest, cx: &OpCtx) -> Result<IcmpReply, OsError> {
+    if cx.is_cancelled() {
+        return Err(OsError::cancelled("icmp_echo"));
+    }
+    let remaining_ms = cx.remaining().as_millis() as u64;
+    if remaining_ms == 0 {
+        return Err(OsError::timeout("icmp_echo"));
+    }
+    let timeout_ms = (req.timeout_ms as u64).min(remaining_ms).max(50) as u32;
+
+    let resolved_src_ip = req.source_ip.map(|s| s.0).or_else(|| {
+        let iface = req.source_iface?;
+        let adapters = collect_adapters().ok()?;
+        let a = adapters.into_iter().find(|a| a.luid == iface)?;
+        a.addresses
+            .into_iter()
+            .find(|e| e.addr.0.is_ipv4() == req.target.0.is_ipv4() && !e.addr.0.is_unspecified())
+            .map(|e| e.addr.0)
+    });
+
+    match req.target.0 {
+        IpAddr::V4(dst) => icmp_v4(dst, resolved_src_ip, &req, timeout_ms),
+        IpAddr::V6(dst) => icmp_v6(dst, resolved_src_ip, &req, timeout_ms),
+    }
+}
+
+fn icmp_v4(
+    dst: Ipv4Addr,
+    src_opt: Option<IpAddr>,
+    req: &IcmpRequest,
+    timeout_ms: u32,
+) -> Result<IcmpReply, OsError> {
+    let handle = unsafe { IcmpCreateFile() }.map_err(|e| {
+        let code = e.code().0;
+        let kind = if (code as u32) == 0x8007_0005 || code == 5 {
+            OsErrorKind::AccessDenied
+        } else {
+            OsErrorKind::Other
+        };
+        OsError::new("IcmpCreateFile", code, kind)
+    })?;
+
+    let payload_len = req.payload_size.max(1) as usize;
+    let payload = vec![0x42u8; payload_len];
+    let reply_size = (std::mem::size_of::<ICMP_ECHO_REPLY>() + payload_len + 64) as u32;
+    let mut reply_buf = vec![0u8; reply_size as usize];
+
+    let src_u32 = match src_opt {
+        Some(IpAddr::V4(v4)) => u32::from_ne_bytes(v4.octets()),
+        _ => 0,
+    };
+    let dst_u32 = u32::from_ne_bytes(dst.octets());
+
+    let opts = IP_OPTION_INFORMATION {
+        Ttl: req.ttl.unwrap_or(64),
+        Tos: 0,
+        Flags: if req.dont_fragment {
+            IP_FLAG_DF as u8
+        } else {
+            0
+        },
+        OptionsSize: 0,
+        OptionsData: std::ptr::null_mut(),
+    };
+    let use_opts = req.dont_fragment || req.ttl.is_some();
+
+    let replies = unsafe {
+        IcmpSendEcho2Ex(
+            handle,
+            None,
+            None,
+            None,
+            src_u32,
+            dst_u32,
+            payload.as_ptr().cast(),
+            payload.len() as u16,
+            use_opts.then_some(&opts),
+            reply_buf.as_mut_ptr().cast(),
+            reply_size,
+            timeout_ms,
+        )
+    };
+    let last_err = if replies == 0 {
+        unsafe { GetLastError().0 }
+    } else {
+        0
+    };
+    let _ = unsafe { IcmpCloseHandle(handle) };
+
+    if replies > 0 {
+        let rep = unsafe { &*(reply_buf.as_ptr().cast::<ICMP_ECHO_REPLY>()) };
+        let responder = SensitiveIp(IpAddr::V4(Ipv4Addr::from(rep.Address.to_ne_bytes())));
+        let replied = rep.Status == IP_SUCCESS;
+        let too_big = rep.Status == IP_PACKET_TOO_BIG;
+        return Ok(IcmpReply {
+            replied,
+            too_big,
+            rtt_ms: replied.then_some(rep.RoundTripTime),
+            responder: Some(responder),
+            path_iface: req.source_iface,
+        });
+    }
+
+    Ok(IcmpReply {
+        replied: false,
+        too_big: last_err == IP_PACKET_TOO_BIG,
+        rtt_ms: None,
+        responder: None,
+        path_iface: req.source_iface,
+    })
+}
+
+fn icmp_v6(
+    dst: Ipv6Addr,
+    src_opt: Option<IpAddr>,
+    req: &IcmpRequest,
+    timeout_ms: u32,
+) -> Result<IcmpReply, OsError> {
+    let handle = unsafe { Icmp6CreateFile() }
+        .map_err(|e| OsError::new("Icmp6CreateFile", e.code().0, OsErrorKind::Other))?;
+
+    let payload_len = req.payload_size.max(1) as usize;
+    let payload = vec![0x42u8; payload_len];
+    let reply_size = (std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + payload_len + 64) as u32;
+    let mut reply_buf = vec![0u8; reply_size as usize];
+
+    let src_v6 = match src_opt {
+        Some(IpAddr::V6(v6)) => v6,
+        _ => Ipv6Addr::UNSPECIFIED,
+    };
+    let src_sa = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: IN6_ADDR {
+            u: IN6_ADDR_0 {
+                Byte: src_v6.octets(),
+            },
+        },
+        Anonymous: Default::default(),
+    };
+    let dst_sa = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        sin6_port: 0,
+        sin6_flowinfo: 0,
+        sin6_addr: IN6_ADDR {
+            u: IN6_ADDR_0 { Byte: dst.octets() },
+        },
+        Anonymous: Default::default(),
+    };
+
+    let opts = IP_OPTION_INFORMATION {
+        Ttl: req.ttl.unwrap_or(64),
+        Tos: 0,
+        Flags: if req.dont_fragment {
+            IP_FLAG_DF as u8
+        } else {
+            0
+        },
+        OptionsSize: 0,
+        OptionsData: std::ptr::null_mut(),
+    };
+    let use_opts = req.dont_fragment || req.ttl.is_some();
+
+    let replies = unsafe {
+        Icmp6SendEcho2(
+            handle,
+            None,
+            None,
+            None,
+            &src_sa,
+            &dst_sa,
+            payload.as_ptr().cast(),
+            payload.len() as u16,
+            use_opts.then_some(&opts),
+            reply_buf.as_mut_ptr().cast(),
+            reply_size,
+            timeout_ms,
+        )
+    };
+    let last_err = if replies == 0 {
+        unsafe { GetLastError().0 }
+    } else {
+        0
+    };
+    let _ = unsafe { IcmpCloseHandle(handle) };
+
+    if replies > 0 {
+        let rep = unsafe { &*(reply_buf.as_ptr().cast::<ICMPV6_ECHO_REPLY_LH>()) };
+        let sin6_addr = unsafe { std::ptr::addr_of!(rep.Address.sin6_addr).read_unaligned() };
+        let bytes: [u8; 16] = sin6_addr
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or([0; 16]);
+        let responder = SensitiveIp(IpAddr::V6(Ipv6Addr::from(bytes)));
+        let replied = rep.Status == IP_SUCCESS;
+        let too_big = rep.Status == IP_PACKET_TOO_BIG;
+        return Ok(IcmpReply {
+            replied,
+            too_big,
+            rtt_ms: replied.then_some(rep.RoundTripTime),
+            responder: Some(responder),
+            path_iface: req.source_iface,
+        });
+    }
+
+    Ok(IcmpReply {
+        replied: false,
+        too_big: last_err == IP_PACKET_TOO_BIG,
+        rtt_ms: None,
+        responder: None,
+        path_iface: req.source_iface,
+    })
+}

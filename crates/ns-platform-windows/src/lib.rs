@@ -1,18 +1,31 @@
 #[cfg(windows)]
+mod ctrlc;
+#[cfg(windows)]
 mod devices;
+#[cfg(windows)]
+mod dns;
 #[cfg(windows)]
 mod helpers;
 #[cfg(windows)]
+mod icmp;
+#[cfg(windows)]
 mod inventory;
 #[cfg(windows)]
+mod ncsi;
+#[cfg(windows)]
 mod routes;
+#[cfg(windows)]
+mod tcp;
+#[cfg(windows)]
+mod winhttp;
 
 use std::net::IpAddr;
 
 use ns_model::{Luid, OsError, UrlValue};
 use ns_platform::{
-    DnsOutcome, DnsRequest, HttpOutcome, HttpRequest, IcmpReply, IcmpRequest, Inventory, OpCtx,
-    Platform, ProxyChoice, ProxyConfig, Route, SystemData, SystemQuery, TcpOutcome, TcpRequest,
+    CancellationToken, DnsOutcome, DnsRequest, HttpOutcome, HttpRequest, IcmpReply, IcmpRequest,
+    Inventory, OpCtx, Platform, ProxyChoice, ProxyConfig, Route, SystemData, SystemQuery,
+    TcpOutcome, TcpRequest,
 };
 
 #[derive(Debug, Default)]
@@ -22,6 +35,47 @@ impl WindowsPlatform {
     pub fn new() -> Self {
         Self
     }
+}
+
+pub fn install_ctrl_c_handler(cancel: CancellationToken) {
+    #[cfg(windows)]
+    ctrlc::install_ctrl_c_handler(cancel);
+    #[cfg(not(windows))]
+    let _ = cancel;
+}
+
+#[cfg(windows)]
+pub fn os_version_string() -> String {
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version_information: *mut OSVERSIONINFOW) -> i32;
+    }
+
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    let status = unsafe { RtlGetVersion(&mut info) };
+    if status == 0 {
+        format!(
+            "{}.{}.{}",
+            info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+        )
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn os_version_string() -> String {
+    "non-windows".to_owned()
+}
+
+#[cfg(windows)]
+pub fn parse_http_date_skew_s(date_header: &str, now_unix_s: i64) -> Option<i64> {
+    winhttp::parse_http_date_skew_s(date_header, now_unix_s)
 }
 
 #[cfg(windows)]
@@ -47,28 +101,31 @@ impl Platform for WindowsPlatform {
         routes::query_best_route(dst, iface)
     }
 
-    fn proxy_config(&self, _cx: &OpCtx) -> Result<ProxyConfig, OsError> {
-        Err(OsError::unavailable("proxy_config_implemented_in_m3"))
+    fn proxy_config(&self, cx: &OpCtx) -> Result<ProxyConfig, OsError> {
+        if cx.is_cancelled() {
+            return Err(OsError::cancelled("proxy_config"));
+        }
+        winhttp::read_proxy_config()
     }
 
-    fn proxy_for_url(&self, _url: &UrlValue, _cx: &OpCtx) -> Result<ProxyChoice, OsError> {
-        Err(OsError::unavailable("proxy_for_url_implemented_in_m3"))
+    fn proxy_for_url(&self, url: &UrlValue, cx: &OpCtx) -> Result<ProxyChoice, OsError> {
+        winhttp::proxy_for_url(url, cx)
     }
 
-    fn icmp_echo(&self, _req: IcmpRequest, _cx: &OpCtx) -> Result<IcmpReply, OsError> {
-        Err(OsError::unavailable("icmp_echo_implemented_in_m3"))
+    fn icmp_echo(&self, req: IcmpRequest, cx: &OpCtx) -> Result<IcmpReply, OsError> {
+        icmp::icmp_echo(req, cx)
     }
 
-    fn tcp_connect(&self, _req: TcpRequest, _cx: &OpCtx) -> Result<TcpOutcome, OsError> {
-        Err(OsError::unavailable("tcp_connect_implemented_in_m3"))
+    fn tcp_connect(&self, req: TcpRequest, cx: &OpCtx) -> Result<TcpOutcome, OsError> {
+        tcp::tcp_connect(req, cx)
     }
 
-    fn dns_query(&self, _req: DnsRequest, _cx: &OpCtx) -> Result<DnsOutcome, OsError> {
-        Err(OsError::unavailable("dns_query_implemented_in_m3"))
+    fn dns_query(&self, req: DnsRequest, cx: &OpCtx) -> Result<DnsOutcome, OsError> {
+        dns::dns_query(req, cx)
     }
 
-    fn http_get(&self, _req: HttpRequest, _cx: &OpCtx) -> Result<HttpOutcome, OsError> {
-        Err(OsError::unavailable("http_get_implemented_in_m3"))
+    fn http_get(&self, req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
+        winhttp::http_get(req, cx)
     }
 
     fn system_info(&self, what: SystemQuery, cx: &OpCtx) -> Result<SystemData, OsError> {
@@ -77,6 +134,8 @@ impl Platform for WindowsPlatform {
         }
         match what {
             SystemQuery::DeviceStates => devices::collect_device_states(),
+            SystemQuery::Ncsi => ncsi::collect_ncsi(),
+            SystemQuery::NcsiProbeOverride => ncsi::collect_ncsi_override(),
             SystemQuery::Neighbors { iface } => {
                 let mut entries = inventory::collect_neighbors()?;
                 if let Some(target) = iface {
@@ -84,7 +143,7 @@ impl Platform for WindowsPlatform {
                 }
                 Ok(SystemData::Neighbors { entries })
             }
-            _ => Err(OsError::unavailable("system_info_implemented_in_m3_m6")),
+            _ => Err(OsError::unavailable("system_info_implemented_in_m6")),
         }
     }
 }
@@ -200,5 +259,16 @@ mod tests {
             "2001:db8::42".parse().unwrap(),
             64
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn parses_http_date_header_skew() {
+        // 1970-01-01 00:00:10 GMT vs now=0 -> +10s
+        assert_eq!(
+            parse_http_date_skew_s("Thu, 01 Jan 1970 00:00:10 GMT", 0),
+            Some(10)
+        );
+        assert_eq!(parse_http_date_skew_s("not-a-date", 0), None);
     }
 }

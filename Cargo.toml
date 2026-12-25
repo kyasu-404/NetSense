@@ -6,6 +6,7 @@ members = [
     "crates/ns-checks",
     "crates/ns-runner",
     "crates/ns-analysis",
+    "crates/ns-report",
     "crates/ns-platform-windows",
     "crates/ns-app",
 ]
@@ -20,6 +21,7 @@ version = "0.0.1"
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+getrandom = "0.4"
 socket2 = "0.6"
 eframe = "0.38"
 ns-model = { path = "crates/ns-model" }
@@ -27,6 +29,7 @@ ns-platform = { path = "crates/ns-platform" }
 ns-checks = { path = "crates/ns-checks" }
 ns-runner = { path = "crates/ns-runner" }
 ns-analysis = { path = "crates/ns-analysis" }
+ns-report = { path = "crates/ns-report" }
 ns-platform-windows = { path = "crates/ns-platform-windows" }
 windows = { version = "0.101", features = [
     "Win32_Foundation",
@@ -35,10 +38,14 @@ windows = { version = "0.101", features = [
     "Win32_NetworkManagement_Dns",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_NetworkListManager",
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",

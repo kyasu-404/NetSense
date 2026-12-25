@@ -2,8 +2,8 @@
 
 use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ns_checks::{
     check_c01_inventory, check_c02_adapter_states, check_c03_device_states, check_c04_best_route,
@@ -101,6 +101,57 @@ fn is_global_v6(ip: IpAddr) -> bool {
     }
 }
 
+fn phase_ctx(budget_ms: u32, total_deadline: Instant, cancel: &CancellationToken) -> OpCtx {
+    let phase_dl = Instant::now() + Duration::from_millis(budget_ms as u64);
+    OpCtx {
+        deadline: phase_dl.min(total_deadline),
+        cancel: cancel.clone(),
+    }
+}
+
+fn run_parallel_bounded<T, R, F>(
+    items: Vec<T>,
+    max_concurrency: usize,
+    sequential: bool,
+    f: F,
+) -> Vec<R>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> R + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if sequential || max_concurrency <= 1 || items.len() == 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let workers = max_concurrency.min(items.len());
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let out: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((idx, item)) = next else {
+                        break;
+                    };
+                    let res = f(item);
+                    out.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((idx, res));
+                }
+            });
+        }
+    });
+
+    let mut collected = out.into_inner().unwrap_or_else(|e| e.into_inner());
+    collected.sort_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, r)| r).collect()
+}
+
 fn make_policy<P: Platform + 'static>(
     platform: Arc<P>,
     config: &DiagConfig,
@@ -161,7 +212,12 @@ where
     }
 
     let budgets = &config.phase_budgets_ms;
-    let p0_cx = OpCtx::with_timeout(Duration::from_millis(budgets.p0_ms as u64), cancel.clone());
+    let total_budget_ms = match config.mode {
+        RunMode::Quick => budgets.quick_total_ms,
+        RunMode::Extended => budgets.extended_total_ms,
+    };
+    let total_deadline = Instant::now() + Duration::from_millis(total_budget_ms as u64);
+    let p0_cx = phase_ctx(budgets.p0_ms, total_deadline, &cancel);
 
     if cancel.is_cancelled() {
         results.push(cancelled_result("c01".into(), CheckId::C01));
@@ -330,7 +386,7 @@ where
     }
 
     // --- P1: C05 (ARP/NDP) и C06 (ICMP шлюза) ---
-    let p1_cx = OpCtx::with_timeout(Duration::from_millis(budgets.p1_ms as u64), cancel.clone());
+    let p1_cx = phase_ctx(budgets.p1_ms, total_deadline, &cancel);
     let icmp_count: u8 = if config.mode == RunMode::Extended {
         10
     } else {
@@ -420,7 +476,7 @@ where
     }
 
     // --- P2: C08 (системный DNS) и C10 (TCP connect) ---
-    let p2_cx = OpCtx::with_timeout(Duration::from_millis(budgets.p2_ms as u64), cancel.clone());
+    let p2_cx = phase_ctx(budgets.p2_ms, total_deadline, &cancel);
     let mut dns_failed = false;
     let mut target_resolved_ip: Option<IpAddr> = target_ip_literal;
 
@@ -517,21 +573,28 @@ where
     }
 
     let mut direct_tcp_failed = false;
-    for (id, ip, port, is_ctrl, is_user, is_unc, tid) in tcp_tasks {
-        let r = run_guarded(id.clone(), CheckId::C10, || {
-            check_c10_tcp(
-                id,
-                ip,
-                port,
-                config.selected_adapter,
-                is_ctrl,
-                is_user,
-                is_unc,
-                tid,
-                platform,
-                &p2_cx,
-            )
-        });
+    let tcp_results = run_parallel_bounded(
+        tcp_tasks,
+        8,
+        is_replay,
+        |(id, ip, port, is_ctrl, is_user, is_unc, tid)| {
+            run_guarded(id.clone(), CheckId::C10, || {
+                check_c10_tcp(
+                    id,
+                    ip,
+                    port,
+                    config.selected_adapter,
+                    is_ctrl,
+                    is_user,
+                    is_unc,
+                    tid,
+                    platform,
+                    &p2_cx,
+                )
+            })
+        },
+    );
+    for r in tcp_results {
         if matches!(
             r.observation,
             Observation::Tcp {
@@ -573,7 +636,7 @@ where
     }
 
     // --- P3: PAC, C11 HTTP(S), C12 NCSI, C13 расхождение времени ---
-    let p3_cx = OpCtx::with_timeout(Duration::from_millis(budgets.p3_ms as u64), cancel.clone());
+    let p3_cx = phase_ctx(budgets.p3_ms, total_deadline, &cancel);
     let mut resolved_proxy_url = proxy_static_url;
     let probe_url = match &config.target {
         Some(TargetSpec::Url { raw, .. }) => raw.clone(),
@@ -601,64 +664,58 @@ where
         results.push(pac_res);
     }
 
-    let mut http_results = Vec::new();
     let active_proxy_for_http = if proxy_required || resolved_proxy_url.is_some() {
         resolved_proxy_url.as_ref()
     } else {
         None
     };
 
+    let mut http_tasks: Vec<(String, UrlValue, bool, bool, bool, Option<String>)> = Vec::new();
     if ext_allowed {
-        // Контрольный HTTP
-        let r_ctl = run_guarded("c11_ctrl_http".into(), CheckId::C11, || {
-            check_c11_http(
-                "c11_ctrl_http".into(),
-                &control_http_url,
-                active_proxy_for_http,
+        http_tasks.push((
+            "c11_ctrl_http".into(),
+            control_http_url.clone(),
+            true,
+            false,
+            false,
+            Some(control_http_body.clone()),
+        ));
+        for (i, u) in config.control_https_urls.iter().enumerate() {
+            http_tasks.push((
+                format!("c11_ctrl_https_{i}"),
+                u.clone(),
+                false,
                 true,
                 false,
-                false,
-                Some(&control_http_body),
-                platform,
-                &p3_cx,
-            )
-        });
-        http_results.push(r_ctl);
+                None,
+            ));
+        }
+    }
+    if let Some(TargetSpec::Url { raw, .. }) = &config.target {
+        http_tasks.push(("c11_target".into(), raw.clone(), false, false, true, None));
+    }
 
-        // Контрольные HTTPS
-        for (i, u) in config.control_https_urls.iter().enumerate() {
-            let id = format!("c11_ctrl_https_{i}");
-            let r = run_guarded(id.clone(), CheckId::C11, || {
+    let http_results = run_parallel_bounded(
+        http_tasks,
+        8,
+        is_replay,
+        |(id, u, is_ch, is_cs, is_user, exp)| {
+            run_guarded(id.clone(), CheckId::C11, || {
                 check_c11_http(
                     id,
-                    u,
+                    &u,
                     active_proxy_for_http,
-                    false,
-                    true,
-                    false,
-                    None,
+                    is_ch,
+                    is_cs,
+                    is_user,
+                    exp.as_deref(),
                     platform,
                     &p3_cx,
                 )
-            });
-            http_results.push(r);
-        }
-    }
-
-    if let Some(TargetSpec::Url { raw, .. }) = &config.target {
-        let r = run_guarded("c11_target".into(), CheckId::C11, || {
-            check_c11_http(
-                "c11_target".into(),
-                raw,
-                active_proxy_for_http,
-                false,
-                false,
-                true,
-                None,
-                platform,
-                &p3_cx,
-            )
-        });
+            })
+        },
+    );
+    for r in &http_results {
         if matches!(
             r.observation,
             Observation::Http {
@@ -679,7 +736,6 @@ where
         ) {
             limitations.push(MsgKey::LimitationUrlAuthRequired);
         }
-        http_results.push(r);
     }
 
     // C13 — расхождение времени из заголовков Date.
@@ -715,7 +771,7 @@ where
     }
 
     // --- P4: Уточнения (C09 по каждому DNS-серверу, повторный путь через прокси) ---
-    let p4_cx = OpCtx::with_timeout(Duration::from_millis(budgets.p4_ms as u64), cancel.clone());
+    let p4_cx = phase_ctx(budgets.p4_ms, total_deadline, &cancel);
     let need_c09 =
         dns_failed || config.mode == RunMode::Extended || config.scenario == Scenario::Lan;
     if need_c09 {
@@ -737,7 +793,7 @@ where
                 Some(a) => vec![a],
                 None => real_adapters.clone(),
             };
-            let mut ran_any_c09 = false;
+            let mut c09_tasks = Vec::new();
             for a in dns_adapters {
                 for &srv in &a.dns_servers {
                     if seen_servers.contains(&srv) {
@@ -745,13 +801,16 @@ where
                     }
                     seen_servers.push(srv);
                     let id = format!("c09_{}", seen_servers.len());
-                    let r = run_guarded(id.clone(), CheckId::C09, || {
-                        check_c09_dns_direct(id, &name, srv, a.is_tunnel, platform, &p4_cx)
-                    });
-                    ran_any_c09 = true;
-                    results.push(r);
+                    c09_tasks.push((id, srv, a.is_tunnel));
                 }
             }
+            let ran_any_c09 = !c09_tasks.is_empty();
+            let c09_results = run_parallel_bounded(c09_tasks, 8, is_replay, |(id, srv, is_tun)| {
+                run_guarded(id.clone(), CheckId::C09, || {
+                    check_c09_dns_direct(id, &name, srv, is_tun, platform, &p4_cx)
+                })
+            });
+            results.extend(c09_results);
             if ran_any_c09 {
                 limitations.push(MsgKey::LimitationC09UnconfirmedPath);
             }

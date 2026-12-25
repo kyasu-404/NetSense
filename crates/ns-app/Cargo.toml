@@ -17,4 +17,5 @@ ns-platform.workspace = true
 ns-checks.workspace = true
 ns-runner.workspace = true
 ns-analysis.workspace = true
+ns-report.workspace = true
 ns-platform-windows.workspace = true

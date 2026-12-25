@@ -2018,6 +2018,7 @@ dependencies = [
  "ns-model",
  "ns-platform",
  "ns-platform-windows",
+ "ns-report",
  "ns-runner",
  "serde",
  "serde_json",
@@ -2055,7 +2056,21 @@ version = "0.0.1"
 dependencies = [
  "ns-model",
  "ns-platform",
+ "socket2",
  "windows 0.101.0",
+]
+
+[[package]]
+name = "ns-report"
+version = "0.0.1"
+dependencies = [
+ "getrandom",
+ "ns-analysis",
+ "ns-model",
+ "ns-platform",
+ "ns-runner",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

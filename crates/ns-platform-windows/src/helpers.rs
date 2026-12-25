@@ -68,3 +68,24 @@ pub fn utf16_slice_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
+
+pub fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn wide_ptr_to_string(ptr: windows::core::PWSTR) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe { ptr.to_string().ok() }.filter(|s| !s.is_empty())
+}
+
+pub fn ip_to_luid_from_adapters(
+    ip: IpAddr,
+    adapters: &[ns_platform::AdapterRecord],
+) -> Option<ns_model::Luid> {
+    adapters
+        .iter()
+        .find(|a| a.addresses.iter().any(|e| e.addr.0 == ip))
+        .map(|a| a.luid)
+}
