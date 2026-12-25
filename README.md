@@ -62,7 +62,7 @@ NetSense поэтапно проверяет сетевой стек (адапт
 | Артефакт / команда | Размер / время | Зависимости CRT |
 |---|---:|---|
 | `netsense-cli.exe` (release, stripped, `+crt-static`) | `2 929 152 Б` (`2,79 МиБ`) | 0 динамических CRT, 18 системных DLL |
-| `netsense.exe` (release, stripped, `+crt-static`) | `16 751 104 Б` (`15,98 МиБ`) | 0 динамических CRT, 29 системных DLL |
+| `netsense.exe` (release, stripped, `+crt-static`) | `16 878 080 Б` (`16,10 МиБ`) | 0 динамических CRT, 29 системных DLL |
 | `netsense-cli.exe --version` | `37 мс` | — |
 | `netsense-cli.exe adapters --format json` | `51 мс` | — |
 | `netsense-cli.exe diag --scenario internet --anonymize` (Quick, лимит 30 с) | `446 мс` | — |
