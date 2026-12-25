@@ -57,7 +57,7 @@ impl From<ScenarioArg> for Scenario {
 #[command(
     name = "netsense-cli",
     version,
-    about = "NetSense CLI — портативная диагностика сети (версия ядра 0.1 / M4)",
+    about = "NetSense CLI — портативная диагностика сети для Windows",
     after_help = "Коды выхода:\n  0 — доступность подтверждена\n  1 — обнаружены проблемы\n  2 — недостаточно данных\n  3 — неверные аргументы\n  4 — внутренняя ошибка"
 )]
 struct Cli {

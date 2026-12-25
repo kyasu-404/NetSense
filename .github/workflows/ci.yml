@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-portable:
+    name: Ubuntu (portable crates)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy portable crates
+        run: cargo clippy -p ns-model -p ns-platform -p ns-checks -p ns-runner -p ns-analysis -p ns-report --all-targets -- -D warnings
+      - name: Test portable crates
+        run: cargo test -p ns-model -p ns-platform -p ns-checks -p ns-runner -p ns-analysis -p ns-report
+
+  windows-full:
+    name: Windows (full workspace + release smoke)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ns-app -p ns-gui -p ns-spikes
+      - name: Verify static CRT linkage
+        run: |
+          .\target\x86_64-pc-windows-msvc\release\ns-spikes.exe crt-static --binary .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe --format txt
+          .\target\x86_64-pc-windows-msvc\release\ns-spikes.exe crt-static --binary .\target\x86_64-pc-windows-msvc\release\netsense.exe --format txt
+      - name: Smoke test CLI replay and adapters
+        run: |
+          .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe replay fixtures\T01\record.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json = .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe adapters --format json | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json | ConvertFrom-Json | Out-Null

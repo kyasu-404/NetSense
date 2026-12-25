@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify SemVer tag matches Cargo.toml
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?)$') {
+            throw "Tag '$tag' is not valid SemVer (expected vX.Y.Z)."
+          }
+          $tagVersion = $Matches[1]
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Could not read workspace.package.version from Cargo.toml."
+          }
+          $crateVersion = $Matches[1]
+          if ($tagVersion -ne $crateVersion) {
+            throw "Version mismatch: tag '$tag' != Cargo.toml '$crateVersion'."
+          }
+          Write-Output "VERSION=$crateVersion" >> $env:GITHUB_ENV
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Build release binaries
+        run: cargo build --release --target x86_64-pc-windows-msvc -p ns-app -p ns-gui -p ns-spikes
+      - name: Verify static CRT linkage
+        run: |
+          .\target\x86_64-pc-windows-msvc\release\ns-spikes.exe crt-static --binary .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe --format txt
+          .\target\x86_64-pc-windows-msvc\release\ns-spikes.exe crt-static --binary .\target\x86_64-pc-windows-msvc\release\netsense.exe --format txt
+      - name: Smoke test CLI
+        run: |
+          .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe replay fixtures\T01\record.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json = .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe adapters --format json | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $json | ConvertFrom-Json | Out-Null
+
+      - name: Package release artifacts and SHA-256
+        run: .\scripts\package-release.ps1 -Version $env:VERSION -TargetDir "target\x86_64-pc-windows-msvc\release" -OutDir "dist"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          NetSense v$env:VERSION (Windows 10/11 x64, portable, static CRT).
+
+          Файлы:
+          - ``netsense.exe`` — графический интерфейс (eframe/wgpu)
+          - ``netsense-cli.exe`` — консольная утилита для автоматизации и headless-диагностики
+          - ``NetSense-v$env:VERSION-windows-x64.zip`` — полный архив с README и LICENSE
+          - ``*.sha256`` и ``SHA256SUMS.txt`` — контрольные суммы SHA-256
+
+          > Важно: контрольная сумма SHA-256 подтверждает целостность файла, но **не заменяет цифровую подпись**. Неподписанный EXE может вызвать предупреждение Windows SmartScreen.
+          "@
+          $notes | Set-Content -Path "dist\RELEASE_NOTES.md" -Encoding UTF8
+          $assets = Get-ChildItem -Path "dist" -File | Where-Object { $_.Name -ne "RELEASE_NOTES.md" } | ForEach-Object { $_.FullName }
+          gh release create "$env:GITHUB_REF_NAME" $assets --title "NetSense v$env:VERSION" --notes-file "dist\RELEASE_NOTES.md"
