@@ -37,6 +37,8 @@ pub fn icmp_echo(req: IcmpRequest, cx: &OpCtx) -> Result<IcmpReply, OsError> {
     }
 }
 
+const IP_TTL_EXPIRED_TRANSIT_U32: u32 = 11013;
+
 fn icmp_v4(
     dst: Ipv4Addr,
     src_opt: Option<IpAddr>,
@@ -105,10 +107,11 @@ fn icmp_v4(
         let responder = SensitiveIp(IpAddr::V4(Ipv4Addr::from(rep.Address.to_ne_bytes())));
         let replied = rep.Status == IP_SUCCESS;
         let too_big = rep.Status == IP_PACKET_TOO_BIG;
+        let ttl_expired = rep.Status == IP_TTL_EXPIRED_TRANSIT_U32;
         return Ok(IcmpReply {
             replied,
             too_big,
-            rtt_ms: replied.then_some(rep.RoundTripTime),
+            rtt_ms: (replied || ttl_expired).then_some(rep.RoundTripTime),
             responder: Some(responder),
             path_iface: req.source_iface,
         });
@@ -210,10 +213,11 @@ fn icmp_v6(
         let responder = SensitiveIp(IpAddr::V6(Ipv6Addr::from(bytes)));
         let replied = rep.Status == IP_SUCCESS;
         let too_big = rep.Status == IP_PACKET_TOO_BIG;
+        let ttl_expired = rep.Status == IP_TTL_EXPIRED_TRANSIT_U32;
         return Ok(IcmpReply {
             replied,
             too_big,
-            rtt_ms: replied.then_some(rep.RoundTripTime),
+            rtt_ms: (replied || ttl_expired).then_some(rep.RoundTripTime),
             responder: Some(responder),
             path_iface: req.source_iface,
         });

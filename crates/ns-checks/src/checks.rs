@@ -1350,6 +1350,33 @@ pub fn check_c18_path_mtu(
     }
 
     let (full_ok, full_too_big) = probe(full_payload).unwrap_or((false, false));
+    let mut best_payload = small_payload;
+    let mut any_too_big = full_too_big;
+
+    // В живом режиме (не replay) уточняем максимальный Path MTU двоичным поиском.
+    if !platform.is_replay() && !full_ok && full_payload > small_payload + 1 {
+        let mut lo = small_payload;
+        let mut hi = full_payload.saturating_sub(1);
+        for _ in 0..10 {
+            if lo >= hi || cx.is_cancelled() || cx.remaining().is_zero() {
+                break;
+            }
+            let mid = lo + (hi - lo).div_ceil(2);
+            let Some((ok, too_big)) = probe(mid) else {
+                break;
+            };
+            if too_big {
+                any_too_big = true;
+            }
+            if ok {
+                best_payload = mid;
+                lo = mid;
+            } else {
+                hi = mid.saturating_sub(1);
+            }
+        }
+    }
+
     CheckResult {
         id: ResultId(id),
         check: CheckId::C18,
@@ -1378,9 +1405,9 @@ pub fn check_c18_path_mtu(
             max_ok: if full_ok {
                 Some(iface_mtu)
             } else {
-                Some(small_payload as u32 + header)
+                Some(best_payload as u32 + header)
             },
-            too_big: Some(full_too_big),
+            too_big: Some(any_too_big),
             large_fails: Some(!full_ok),
         },
         os_error: None,
@@ -1388,17 +1415,28 @@ pub fn check_c18_path_mtu(
     }
 }
 
-pub fn check_c19_trace(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceHop {
+    pub ttl: u8,
+    pub responder: Option<SensitiveIp>,
+    pub rtt_ms: Option<u32>,
+    pub reached: bool,
+}
+
+pub fn trace_route_hops(
     id: String,
     target: SensitiveIp,
     iface: Option<Luid>,
     platform: &dyn Platform,
     cx: &OpCtx,
-) -> CheckResult {
+) -> (CheckResult, Vec<TraceHop>) {
+    let mut hops_vec = Vec::new();
     let mut hops = 0u32;
     let mut reached = false;
+    let mut silent_streak = 0u32;
+
     for ttl in 1..=30u8 {
-        if cx.is_cancelled() {
+        if cx.is_cancelled() || cx.remaining().is_zero() {
             break;
         }
         let req = IcmpRequest {
@@ -1414,15 +1452,32 @@ pub fn check_c19_trace(
         match platform.icmp_echo(req, cx) {
             Ok(rep) => {
                 hops = ttl as u32;
-                if rep.responder == Some(target) && rep.replied {
+                let hop_reached = rep.responder == Some(target) && rep.replied;
+                let has_responder = rep.responder.is_some();
+                hops_vec.push(TraceHop {
+                    ttl,
+                    responder: rep.responder,
+                    rtt_ms: rep.rtt_ms,
+                    reached: hop_reached,
+                });
+                if hop_reached {
                     reached = true;
                     break;
+                }
+                if has_responder {
+                    silent_streak = 0;
+                } else {
+                    silent_streak += 1;
+                    if !platform.is_replay() && ttl >= 3 && silent_streak >= 5 {
+                        break;
+                    }
                 }
             }
             Err(_) => break,
         }
     }
-    CheckResult {
+
+    let result = CheckResult {
         id: ResultId(id),
         check: CheckId::C19,
         scope: Scope {
@@ -1446,7 +1501,18 @@ pub fn check_c19_trace(
         observation: Observation::Trace { hops, reached },
         os_error: None,
         depends_on: vec![],
-    }
+    };
+    (result, hops_vec)
+}
+
+pub fn check_c19_trace(
+    id: String,
+    target: SensitiveIp,
+    iface: Option<Luid>,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    trace_route_hops(id, target, iface, platform, cx).0
 }
 
 pub fn check_c20_domain_controller(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {

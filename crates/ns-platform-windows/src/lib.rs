@@ -1,9 +1,15 @@
 #[cfg(windows)]
+mod counters;
+#[cfg(windows)]
 mod ctrlc;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
 mod dns;
+#[cfg(windows)]
+mod domain;
+#[cfg(windows)]
+mod events;
 #[cfg(windows)]
 mod helpers;
 #[cfg(windows)]
@@ -15,7 +21,11 @@ mod ncsi;
 #[cfg(windows)]
 mod routes;
 #[cfg(windows)]
+mod services;
+#[cfg(windows)]
 mod tcp;
+#[cfg(windows)]
+mod wifi;
 #[cfg(windows)]
 mod winhttp;
 
@@ -166,7 +176,11 @@ impl Platform for WindowsPlatform {
                 }
                 Ok(SystemData::Neighbors { entries })
             }
-            _ => Err(OsError::unavailable("system_info_implemented_in_m6")),
+            SystemQuery::Wifi { iface } => wifi::collect_wifi(iface),
+            SystemQuery::Services => services::collect_services(),
+            SystemQuery::Events => events::collect_events(cx),
+            SystemQuery::CountersDelta { iface } => counters::collect_counters_delta(iface, cx),
+            SystemQuery::DomainController => domain::collect_domain_controller(cx),
         }
     }
 }

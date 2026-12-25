@@ -49,7 +49,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                                 ToolKind::Tcp => "IP-адрес или имя хоста",
                                 ToolKind::Dns => "Доменное имя",
                                 ToolKind::Http => "URL (http:// или https://)",
-                                ToolKind::Traceroute | ToolKind::Mtu => "Цель",
+                                ToolKind::Traceroute | ToolKind::Mtu => "IP-адрес или имя хоста",
                             },
                         );
                         ui.add(
@@ -57,6 +57,9 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                                 .hint_text(match app.tool_kind {
                                     ToolKind::Http => "https://example.com/",
                                     ToolKind::Dns => "example.com",
+                                    ToolKind::Traceroute | ToolKind::Mtu => {
+                                        "1.1.1.1 или example.com"
+                                    }
                                     _ => "1.1.1.1",
                                 })
                                 .desired_width(380.0),
