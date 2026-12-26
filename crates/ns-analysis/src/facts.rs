@@ -1,10 +1,87 @@
+use std::net::IpAddr;
 use std::ops::Not;
 
 use ns_model::{
-    AdapterKind, CheckResult, CheckStatus, DadState, DiagConfig, DnsOutcomeKind, Family, Luid,
-    NeighborState, Observation, ProxyConnectKind, ResultId, SensitiveIp, TargetSpec, TcpResultKind,
-    TlsErrorKind, Tri,
+    AdapterKind, AdapterObs, CheckResult, CheckStatus, DadState, DiagConfig, DnsOutcomeKind,
+    Family, Luid, NeighborState, Observation, ProxyConnectKind, ResultId, SensitiveIp, TargetSpec,
+    TcpResultKind, TlsErrorKind, Tri,
 };
+
+/// Идентификаторы `CheckResult.id`, сгруппированные по категориям фактов.
+#[derive(Debug, Clone, Default)]
+pub struct FactEvidence {
+    pub adapter: Vec<ResultId>,
+    pub device_states: Vec<ResultId>,
+    pub route: Vec<ResultId>,
+    pub control_route: Vec<ResultId>,
+    pub gw_neigh_ok: Vec<ResultId>,
+    pub gw_neigh_fail: Vec<ResultId>,
+    pub gw_icmp_ok: Vec<ResultId>,
+    pub gw_icmp_fail: Vec<ResultId>,
+    pub ext_tcp_ok: Vec<ResultId>,
+    pub ext_tcp_fail: Vec<ResultId>,
+    pub tgt_tcp: Vec<ResultId>,
+    pub sys_dns_ok: Vec<ResultId>,
+    pub sys_dns_fail: Vec<ResultId>,
+    pub tgt_dns: Vec<ResultId>,
+    pub proxy_cfg: Vec<ResultId>,
+    pub pac: Vec<ResultId>,
+    pub proxy_http: Vec<ResultId>,
+    pub control_http: Vec<ResultId>,
+    pub https: Vec<ResultId>,
+    pub tgt_http: Vec<ResultId>,
+    pub ncsi: Vec<ResultId>,
+    pub clock: Vec<ResultId>,
+    pub wifi: Vec<ResultId>,
+    pub services: Vec<ResultId>,
+    pub events: Vec<ResultId>,
+    pub counters: Vec<ResultId>,
+    pub mtu: Vec<ResultId>,
+    pub dc: Vec<ResultId>,
+    pub v4: Vec<ResultId>,
+    pub v6: Vec<ResultId>,
+}
+
+impl FactEvidence {
+    pub fn sort_and_dedup(&mut self) {
+        let lists = [
+            &mut self.adapter,
+            &mut self.device_states,
+            &mut self.route,
+            &mut self.control_route,
+            &mut self.gw_neigh_ok,
+            &mut self.gw_neigh_fail,
+            &mut self.gw_icmp_ok,
+            &mut self.gw_icmp_fail,
+            &mut self.ext_tcp_ok,
+            &mut self.ext_tcp_fail,
+            &mut self.tgt_tcp,
+            &mut self.sys_dns_ok,
+            &mut self.sys_dns_fail,
+            &mut self.tgt_dns,
+            &mut self.proxy_cfg,
+            &mut self.pac,
+            &mut self.proxy_http,
+            &mut self.control_http,
+            &mut self.https,
+            &mut self.tgt_http,
+            &mut self.ncsi,
+            &mut self.clock,
+            &mut self.wifi,
+            &mut self.services,
+            &mut self.events,
+            &mut self.counters,
+            &mut self.mtu,
+            &mut self.dc,
+            &mut self.v4,
+            &mut self.v6,
+        ];
+        for list in lists {
+            list.sort();
+            list.dedup();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DnsServerFact {
@@ -126,6 +203,7 @@ pub struct Facts {
 
     // ссылки на доказательства / опровержения (CheckResult.id)
     pub evidence_ids: Vec<ResultId>,
+    pub fact_evidence: FactEvidence,
 }
 
 impl Facts {
@@ -267,7 +345,8 @@ pub fn extract_facts(
     let mut saw_http_via_proxy = false;
     let mut saw_task_http_direct = false;
     let mut sys_target_dns_ok = 0usize;
-    let mut all_configured_dns_local = true;
+    let mut tgt_dns_ok_ids: Vec<ResultId> = Vec::new();
+    let mut all_configured_dns_external = true;
     let mut saw_any_configured_dns = false;
 
     // 1. C01: Адаптеры и адресация
@@ -309,15 +388,16 @@ pub fn extract_facts(
 
                 for d in &a.dns_servers {
                     saw_any_configured_dns = true;
-                    if !is_private_ip(d.0) {
-                        all_configured_dns_local = false;
+                    if is_local_dns_server(d.0, a) {
+                        all_configured_dns_external = false;
                     }
                 }
+                f.fact_evidence.adapter.push(r.id.clone());
                 f.evidence_ids.push(r.id.clone());
             }
         }
     }
-    f.all_dns_servers_external = saw_any_configured_dns && !all_configured_dns_local;
+    f.all_dns_servers_external = saw_any_configured_dns && all_configured_dns_external;
 
     let sel_luid = config.selected_adapter;
 
@@ -330,6 +410,7 @@ pub fn extract_facts(
                 } else if r.status == CheckStatus::Ok && f.device_error == Tri::Unknown {
                     f.device_error = Tri::from_bool(*faulty_count > 0);
                 }
+                f.fact_evidence.device_states.push(r.id.clone());
             }
             Observation::Route {
                 found,
@@ -347,8 +428,10 @@ pub fn extract_facts(
                             Some(Family::V6) => target_saw_v6 = true,
                             None => target_saw_dual = true,
                         }
+                        f.fact_evidence.route.push(r.id.clone());
                     } else {
                         control_route = Some(entry);
+                        f.fact_evidence.control_route.push(r.id.clone());
                     }
                     f.evidence_ids.push(r.id.clone());
                 }
@@ -360,9 +443,13 @@ pub fn extract_facts(
                         | NeighborState::Stale
                         | NeighborState::Delay
                         | NeighborState::Probe
-                        | NeighborState::Permanent => f.gw_neigh_reachable = Tri::True,
+                        | NeighborState::Permanent => {
+                            f.gw_neigh_reachable = Tri::True;
+                            f.fact_evidence.gw_neigh_ok.push(r.id.clone());
+                        }
                         NeighborState::Unreachable | NeighborState::Incomplete => {
-                            f.gw_neigh_failed = Tri::True
+                            f.gw_neigh_failed = Tri::True;
+                            f.fact_evidence.gw_neigh_fail.push(r.id.clone());
                         }
                         NeighborState::Unknown => {}
                     }
@@ -388,6 +475,11 @@ pub fn extract_facts(
                     if *sent > 0 {
                         f.gw_icmp_ok = Tri::from_bool(*received > 0);
                         f.gw_loss_pct = *loss_pct;
+                        if *received > 0 {
+                            f.fact_evidence.gw_icmp_ok.push(r.id.clone());
+                        } else {
+                            f.fact_evidence.gw_icmp_fail.push(r.id.clone());
+                        }
                     }
                     f.evidence_ids.push(r.id.clone());
                 }
@@ -407,6 +499,7 @@ pub fn extract_facts(
                         saw_static_proxy_bypass = true;
                     }
                 }
+                f.fact_evidence.proxy_cfg.push(r.id.clone());
             }
             Observation::ProxyResolution {
                 applies,
@@ -428,6 +521,7 @@ pub fn extract_facts(
                         f.pac_error = Tri::False;
                     }
                 }
+                f.fact_evidence.pac.push(r.id.clone());
                 f.evidence_ids.push(r.id.clone());
             }
             Observation::DnsSystem {
@@ -438,6 +532,7 @@ pub fn extract_facts(
             } => {
                 if matches_iface(sel_luid, r) {
                     if *is_target {
+                        f.fact_evidence.tgt_dns.push(r.id.clone());
                         match r.scope.family {
                             Some(Family::V4) => target_saw_v4 = true,
                             Some(Family::V6) => target_saw_v6 = true,
@@ -449,6 +544,7 @@ pub fn extract_facts(
                                 f.tgt_name_nxdomain = Tri::False;
                                 f.tgt_name_failed = Tri::False;
                                 sys_target_dns_ok += 1;
+                                tgt_dns_ok_ids.push(r.id.clone());
                             }
                             DnsOutcomeKind::Nxdomain => {
                                 f.tgt_name_nxdomain = Tri::True;
@@ -456,6 +552,7 @@ pub fn extract_facts(
                                 f.tgt_name_failed = Tri::False;
                                 // NXDOMAIN подтверждает работоспособность DNS-сервера!
                                 f.sys_ok_count += 1;
+                                f.fact_evidence.sys_dns_ok.push(r.id.clone());
                             }
                             DnsOutcomeKind::Timeout
                             | DnsOutcomeKind::Servfail
@@ -464,6 +561,7 @@ pub fn extract_facts(
                             | DnsOutcomeKind::Failed => {
                                 f.tgt_name_failed = Tri::True;
                                 f.sys_fail_count += 1;
+                                f.fact_evidence.sys_dns_fail.push(r.id.clone());
                             }
                             DnsOutcomeKind::Cancelled => f.sys_missing_count += 1,
                         }
@@ -471,6 +569,7 @@ pub fn extract_facts(
                         match outcome {
                             DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain => {
                                 f.sys_ok_count += 1;
+                                f.fact_evidence.sys_dns_ok.push(r.id.clone());
                                 if *public_name_private_ip {
                                     f.public_name_private_ip = Tri::True;
                                 }
@@ -481,6 +580,7 @@ pub fn extract_facts(
                             | DnsOutcomeKind::NoServer
                             | DnsOutcomeKind::Failed => {
                                 f.sys_fail_count += 1;
+                                f.fact_evidence.sys_dns_fail.push(r.id.clone());
                             }
                             DnsOutcomeKind::Cancelled => f.sys_missing_count += 1,
                         }
@@ -544,6 +644,7 @@ pub fn extract_facts(
                         f.policy_denied = Tri::True;
                     }
                     if *is_user_target {
+                        f.fact_evidence.tgt_tcp.push(r.id.clone());
                         match r.scope.family {
                             Some(Family::V4) => target_saw_v4 = true,
                             Some(Family::V6) => target_saw_v6 = true,
@@ -562,24 +663,32 @@ pub fn extract_facts(
                             std::net::IpAddr::V6(_) => Family::V6,
                         });
                         match fam {
-                            Family::V4 => match outcome {
-                                TcpResultKind::Ok => {
-                                    f.ext_ok_count += 1;
-                                    f.beyond_gw_ok = Tri::True;
-                                    v4_any_ok = true;
+                            Family::V4 => {
+                                f.fact_evidence.v4.push(r.id.clone());
+                                match outcome {
+                                    TcpResultKind::Ok => {
+                                        f.ext_ok_count += 1;
+                                        f.beyond_gw_ok = Tri::True;
+                                        v4_any_ok = true;
+                                        f.fact_evidence.ext_tcp_ok.push(r.id.clone());
+                                    }
+                                    TcpResultKind::Refused
+                                    | TcpResultKind::Timeout
+                                    | TcpResultKind::Unreachable
+                                    | TcpResultKind::Denied => {
+                                        f.ext_fail_count += 1;
+                                        v4_any_fail = true;
+                                        f.fact_evidence.ext_tcp_fail.push(r.id.clone());
+                                    }
                                 }
-                                TcpResultKind::Refused
-                                | TcpResultKind::Timeout
-                                | TcpResultKind::Unreachable
-                                | TcpResultKind::Denied => {
-                                    f.ext_fail_count += 1;
-                                    v4_any_fail = true;
+                            }
+                            Family::V6 => {
+                                f.fact_evidence.v6.push(r.id.clone());
+                                match outcome {
+                                    TcpResultKind::Ok => v6_any_ok = true,
+                                    _ => v6_any_fail = true,
                                 }
-                            },
-                            Family::V6 => match outcome {
-                                TcpResultKind::Ok => v6_any_ok = true,
-                                _ => v6_any_fail = true,
-                            },
+                            }
                         }
                     }
                     f.evidence_ids.push(r.id.clone());
@@ -605,6 +714,7 @@ pub fn extract_facts(
                     if *via_proxy {
                         saw_http_via_proxy = true;
                         f.proxy_connect = *proxy_connect;
+                        f.fact_evidence.proxy_http.push(r.id.clone());
                         if let Some(code) = status_code {
                             f.proxy_status = Some(*code);
                             if (200..400).contains(code) {
@@ -617,20 +727,29 @@ pub fn extract_facts(
                     if *status_code == Some(407) {
                         saw_http_via_proxy = true;
                         f.proxy_status = Some(407);
+                        f.fact_evidence.proxy_http.push(r.id.clone());
                     }
                     if *tls_error != TlsErrorKind::None || status_code.is_some() {
                         f.connection_established = Tri::True;
                     }
                     if let Some(skew) = date_skew_s {
                         f.clock_skew_s = Some(*skew);
+                        f.fact_evidence.clock.push(r.id.clone());
                     }
                     if *is_control_http {
+                        f.fact_evidence.control_http.push(r.id.clone());
                         if *control_match == Some(true) {
                             f.control_http_match = Tri::True;
                             f.web_ok = Tri::True;
                             match r.scope.family {
-                                Some(Family::V4) => v4_any_ok = true,
-                                Some(Family::V6) => v6_any_ok = true,
+                                Some(Family::V4) => {
+                                    v4_any_ok = true;
+                                    f.fact_evidence.v4.push(r.id.clone());
+                                }
+                                Some(Family::V6) => {
+                                    v6_any_ok = true;
+                                    f.fact_evidence.v6.push(r.id.clone());
+                                }
                                 None => {}
                             }
                         } else if *redirect {
@@ -644,20 +763,33 @@ pub fn extract_facts(
                         } else {
                             f.control_http_failed = Tri::True;
                             match r.scope.family {
-                                Some(Family::V4) => v4_any_fail = true,
-                                Some(Family::V6) => v6_any_fail = true,
+                                Some(Family::V4) => {
+                                    v4_any_fail = true;
+                                    f.fact_evidence.v4.push(r.id.clone());
+                                }
+                                Some(Family::V6) => {
+                                    v6_any_fail = true;
+                                    f.fact_evidence.v6.push(r.id.clone());
+                                }
                                 None => {}
                             }
                         }
                     }
                     if *is_control_https {
+                        f.fact_evidence.https.push(r.id.clone());
                         if *tls_error != TlsErrorKind::None {
                             f.tls_error = Some(*tls_error);
                         } else if status_code.is_some() {
                             f.web_ok = Tri::True;
                             match r.scope.family {
-                                Some(Family::V4) => v4_any_ok = true,
-                                Some(Family::V6) => v6_any_ok = true,
+                                Some(Family::V4) => {
+                                    v4_any_ok = true;
+                                    f.fact_evidence.v4.push(r.id.clone());
+                                }
+                                Some(Family::V6) => {
+                                    v6_any_ok = true;
+                                    f.fact_evidence.v6.push(r.id.clone());
+                                }
                                 None => {}
                             }
                             if f.tls_error.is_none() {
@@ -665,13 +797,20 @@ pub fn extract_facts(
                             }
                         } else {
                             match r.scope.family {
-                                Some(Family::V4) => v4_any_fail = true,
-                                Some(Family::V6) => v6_any_fail = true,
+                                Some(Family::V4) => {
+                                    v4_any_fail = true;
+                                    f.fact_evidence.v4.push(r.id.clone());
+                                }
+                                Some(Family::V6) => {
+                                    v6_any_fail = true;
+                                    f.fact_evidence.v6.push(r.id.clone());
+                                }
                                 None => {}
                             }
                         }
                     }
                     if *is_user_target {
+                        f.fact_evidence.tgt_http.push(r.id.clone());
                         match r.scope.family {
                             Some(Family::V4) => target_saw_v4 = true,
                             Some(Family::V6) => target_saw_v6 = true,
@@ -694,19 +833,23 @@ pub fn extract_facts(
             Observation::Ncsi { iface, internet } => {
                 if sel_luid.is_none() || Some(*iface) == sel_luid || f.iface == Some(*iface) {
                     f.ncsi_internet = Tri::from_bool(*internet);
+                    f.fact_evidence.ncsi.push(r.id.clone());
                     f.evidence_ids.push(r.id.clone());
                 }
             }
             Observation::ClockSkew { skew_s } => {
                 f.clock_skew_s = Some(*skew_s);
+                f.fact_evidence.clock.push(r.id.clone());
             }
             Observation::Wifi { rssi_dbm, .. } => {
                 if matches_iface(sel_luid, r) {
                     f.rssi_dbm = *rssi_dbm;
+                    f.fact_evidence.wifi.push(r.id.clone());
                 }
             }
             Observation::Services { stopped } => {
                 f.service_stopped = Tri::from_bool(!stopped.is_empty());
+                f.fact_evidence.services.push(r.id.clone());
             }
             Observation::Events {
                 ip_conflict,
@@ -726,10 +869,12 @@ pub fn extract_facts(
                 if *policy_block {
                     f.policy_event = Tri::True;
                 }
+                f.fact_evidence.events.push(r.id.clone());
             }
             Observation::CountersDelta { errors_growing, .. } => {
                 if matches_iface(sel_luid, r) {
                     f.errors_growing = Tri::from_bool(*errors_growing);
+                    f.fact_evidence.counters.push(r.id.clone());
                 }
             }
             Observation::PathMtu {
@@ -743,6 +888,7 @@ pub fn extract_facts(
                 f.mtu_full_ok = Tri::from_option(*full_ok);
                 f.mtu_too_big = Tri::from_option(*too_big);
                 f.mtu_large_fails = Tri::from_option(*large_fails);
+                f.fact_evidence.mtu.push(r.id.clone());
             }
             Observation::DomainController {
                 domain_joined,
@@ -752,6 +898,7 @@ pub fn extract_facts(
                 f.domain_joined = Tri::from_bool(*domain_joined);
                 f.dc_found = Tri::from_option(*dc_found);
                 f.dc_tcp_ok = Tri::from_option(*dc_tcp_ok);
+                f.fact_evidence.dc.push(r.id.clone());
             }
             Observation::None => {
                 // Учитываем отсутствующие/недоступные контрольные пробы (например T28!).
@@ -812,6 +959,9 @@ pub fn extract_facts(
             .or_else(|| target_routes.first().copied());
         picked.map(|(_, has_gw, via_tun, gw_in_pfx)| (any_found, has_gw, via_tun, gw_in_pfx))
     } else {
+        f.fact_evidence
+            .route
+            .extend(f.fact_evidence.control_route.iter().cloned());
         control_route
     };
     if let Some((found, has_gw, via_tun, gw_in_pfx)) = chosen_route {
@@ -826,6 +976,7 @@ pub fn extract_facts(
     // Если контрольный HTTP не сработал, но цель — HTTPS и TCP прошёл, не перетираем явный сбой.
     if sys_target_dns_ok > 0 && f.sys_ok_count == 0 {
         f.sys_ok_count = sys_target_dns_ok;
+        f.fact_evidence.sys_dns_ok.extend(tgt_dns_ok_ids);
     }
 
     if v4_any_ok {
@@ -878,20 +1029,57 @@ pub fn extract_facts(
     // Гарантируем детерминированный порядок доказательств независимо от порядка выполнения задач.
     f.evidence_ids.sort();
     f.evidence_ids.dedup();
+    f.fact_evidence.sort_and_dedup();
 
     (f, selected_adapter_unverified)
 }
 
-fn is_private_ip(ip: std::net::IpAddr) -> bool {
+fn ip_in_prefix(addr: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
+    match (addr, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            if prefix_len == 0 {
+                return true;
+            }
+            if prefix_len >= 32 {
+                return a == n;
+            }
+            let mask = !0u32 << (32 - prefix_len);
+            (u32::from(a) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            if prefix_len == 0 {
+                return true;
+            }
+            if prefix_len >= 128 {
+                return a == n;
+            }
+            let mask = !0u128 << (128 - prefix_len);
+            (u128::from(a) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn is_local_dns_server(ip: IpAddr, adapter: &AdapterObs) -> bool {
+    is_private_ip(ip)
+        || (!ip.is_unspecified() && adapter.gateways.iter().any(|g| g.0 == ip))
+        || adapter.addresses.iter().any(|e| {
+            !e.addr.0.is_unspecified()
+                && e.prefix_len > 0
+                && ip_in_prefix(ip, e.addr.0, e.prefix_len)
+        })
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
+        IpAddr::V4(v4) => {
             let o = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
         }
-        std::net::IpAddr::V6(v6) => {
+        IpAddr::V6(v6) => {
             v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unique_local()
         }
     }

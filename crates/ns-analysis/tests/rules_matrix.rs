@@ -1164,3 +1164,472 @@ fn static_proxy_bypassed_target_http_sets_proxy_applies_false() {
     assert_eq!(f1.proxy_applies, Tri::False);
     assert_eq!(f2.proxy_applies, Tri::False);
 }
+
+fn mk_adapter_result(
+    id: &str,
+    addr: &str,
+    prefix_len: u8,
+    dad_state: ns_model::DadState,
+    gateways: Vec<&str>,
+    dns_servers: Vec<&str>,
+) -> ns_model::CheckResult {
+    use ns_model::{
+        AdapterKind, AdapterObs, CheckId, CheckResult, CheckStatus, IfIndex, IpPrefixObs,
+        Observation, PathInfo, Scope, Timestamp,
+    };
+
+    CheckResult {
+        id: ResultId(id.into()),
+        check: CheckId::C01,
+        scope: Scope::default(),
+        path: PathInfo::default(),
+        started: Timestamp(0),
+        duration_ms: 1,
+        timeout_ms: 2000,
+        status: CheckStatus::Ok,
+        observation: Observation::Adapters {
+            adapters: vec![AdapterObs {
+                luid: Luid(1),
+                if_index: IfIndex(1),
+                kind: AdapterKind::Physical,
+                is_tunnel: false,
+                admin_up: true,
+                oper_up: true,
+                media_up: true,
+                dhcp_on: true,
+                lease_valid: Some(true),
+                mac: None,
+                mtu: 1500,
+                link_speed_bps: Some(1_000_000_000),
+                addresses: vec![IpPrefixObs {
+                    addr: SensitiveIp(addr.parse().unwrap()),
+                    prefix_len,
+                    dad_state,
+                    is_apipa: false,
+                    is_global_v6: false,
+                }],
+                gateways: gateways
+                    .into_iter()
+                    .map(|g| SensitiveIp(g.parse().unwrap()))
+                    .collect(),
+                dns_servers: dns_servers
+                    .into_iter()
+                    .map(|d| SensitiveIp(d.parse().unwrap()))
+                    .collect(),
+                dns_suffix: None,
+            }],
+        },
+        os_error: None,
+        depends_on: vec![],
+    }
+}
+
+#[test]
+fn mixed_local_and_external_dns_does_not_let_h08_suppress_h09() {
+    use ns_analysis::extract_facts;
+
+    let cfg = DiagConfig::default_for(Scenario::Internet);
+
+    // Смешанный набор: локальный RFC1918 + внешний DNS -> НЕ все внешние.
+    let c01_mixed = mk_adapter_result(
+        "c01_adapters",
+        "192.168.1.10",
+        24,
+        ns_model::DadState::Preferred,
+        vec!["192.168.1.1"],
+        vec!["192.168.1.1", "8.8.8.8"],
+    );
+    let (mut facts_mixed, _) = extract_facts(&[c01_mixed], &cfg, false);
+    assert!(
+        !facts_mixed.all_dns_servers_external,
+        "mixed [192.168.1.1, 8.8.8.8] must set all_dns_servers_external=false"
+    );
+    facts_mixed.external_allowed = true;
+    facts_mixed.route_found = Tri::True;
+    facts_mixed.gw_icmp_ok = Tri::True;
+    facts_mixed.proxy_applies = Tri::False;
+    facts_mixed.ext_fail_count = 3;
+    facts_mixed.control_http_failed = Tri::True;
+    facts_mixed.sys_ok_count = 0;
+    facts_mixed.sys_fail_count = 2;
+    let rep_mixed = eval(&facts_mixed, &cfg);
+    assert_eq!(
+        find(&rep_mixed, RuleId::H08).unwrap().state,
+        HypothesisState::Active
+    );
+    let h09_mixed = find(&rep_mixed, RuleId::H09).unwrap();
+    assert_eq!(
+        h09_mixed.state,
+        HypothesisState::Active,
+        "H09 must remain Active when DNS list mixes local and external servers: {h09_mixed:?}"
+    );
+    assert!(!h09_mixed.blocked_by.contains(&RuleId::H08));
+
+    // Не-RFC1918 DNS внутри подсети адаптера или совпадающий со шлюзом -> локальный.
+    let c01_subnet = mk_adapter_result(
+        "c01_adapters",
+        "198.51.100.10",
+        24,
+        ns_model::DadState::Preferred,
+        vec!["203.0.113.1"],
+        vec!["198.51.100.53", "8.8.8.8"],
+    );
+    let (facts_subnet, _) = extract_facts(&[c01_subnet], &cfg, false);
+    assert!(!facts_subnet.all_dns_servers_external);
+
+    let c01_gw = mk_adapter_result(
+        "c01_adapters",
+        "198.51.100.10",
+        24,
+        ns_model::DadState::Preferred,
+        vec!["203.0.113.1"],
+        vec!["203.0.113.1", "8.8.8.8"],
+    );
+    let (facts_gw, _) = extract_facts(&[c01_gw], &cfg, false);
+    assert!(!facts_gw.all_dns_servers_external);
+
+    // Все DNS внешние -> all_dns_servers_external=true, H08 блокирует H09.
+    let c01_ext = mk_adapter_result(
+        "c01_adapters",
+        "192.168.1.10",
+        24,
+        ns_model::DadState::Preferred,
+        vec!["192.168.1.1"],
+        vec!["1.1.1.1", "8.8.8.8"],
+    );
+    let (mut facts_ext, _) = extract_facts(&[c01_ext], &cfg, false);
+    assert!(
+        facts_ext.all_dns_servers_external,
+        "[1.1.1.1, 8.8.8.8] must set all_dns_servers_external=true"
+    );
+    facts_ext.external_allowed = true;
+    facts_ext.route_found = Tri::True;
+    facts_ext.gw_icmp_ok = Tri::True;
+    facts_ext.proxy_applies = Tri::False;
+    facts_ext.ext_fail_count = 3;
+    facts_ext.control_http_failed = Tri::True;
+    facts_ext.sys_ok_count = 0;
+    facts_ext.sys_fail_count = 2;
+    let rep_ext = eval(&facts_ext, &cfg);
+    assert_eq!(
+        find(&rep_ext, RuleId::H08).unwrap().state,
+        HypothesisState::Active
+    );
+    let h09_ext = find(&rep_ext, RuleId::H09).unwrap();
+    assert_eq!(h09_ext.state, HypothesisState::Consequence);
+    assert!(h09_ext.blocked_by.contains(&RuleId::H08));
+}
+
+#[test]
+fn hypotheses_receive_distinct_rule_specific_evidence_contradictions_and_missing() {
+    use ns_analysis::analyze;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, DadState, DnsOutcomeKind, Family, HostName,
+        NeighborState, Observation, PathInfo, Scope, TargetId, Timestamp, UrlValue,
+    };
+
+    let cfg = DiagConfig::default_for(Scenario::Internet);
+    let mut c01 = mk_adapter_result(
+        "c01_adapters",
+        "192.168.1.10",
+        24,
+        DadState::Preferred,
+        vec!["192.168.1.1"],
+        vec!["192.168.1.1"],
+    );
+    if let Observation::Adapters { adapters } = &mut c01.observation {
+        adapters[0].addresses.push(ns_model::IpPrefixObs {
+            addr: SensitiveIp("192.168.1.11".parse().unwrap()),
+            prefix_len: 24,
+            dad_state: DadState::Duplicate,
+            is_apipa: false,
+            is_global_v6: false,
+        });
+    }
+    let results = vec![
+        c01,
+        CheckResult {
+            id: ResultId("c04_primary".into()),
+            check: CheckId::C04,
+            scope: Scope {
+                family: Some(Family::V4),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 1,
+            timeout_ms: 1000,
+            status: CheckStatus::Ok,
+            observation: Observation::Route {
+                found: true,
+                has_gateway: true,
+                via_tunnel: false,
+                gw_in_prefix: Some(true),
+                next_hop: Some(SensitiveIp("192.168.1.1".parse().unwrap())),
+                metric: Some(25),
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c05_gw_neigh".into()),
+            check: CheckId::C05,
+            scope: Scope {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 1,
+            timeout_ms: 1000,
+            status: CheckStatus::Ok,
+            observation: Observation::Neighbor {
+                ip: SensitiveIp("192.168.1.1".parse().unwrap()),
+                state: NeighborState::Reachable,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c06_gw_icmp".into()),
+            check: CheckId::C06,
+            scope: Scope {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 1,
+            timeout_ms: 1000,
+            status: CheckStatus::Ok,
+            observation: Observation::Icmp {
+                sent: 3,
+                received: 3,
+                loss_pct: Some(0),
+                avg_rtt_ms: Some(1),
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c08_sys_dns_0".into()),
+            check: CheckId::C08,
+            scope: Scope {
+                family: Some(Family::V4),
+                target: Some(TargetId("www.msftconnecttest.com".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 10,
+            timeout_ms: 4000,
+            status: CheckStatus::Failed,
+            observation: Observation::DnsSystem {
+                name: HostName("www.msftconnecttest.com".into()),
+                is_target: false,
+                outcome: DnsOutcomeKind::Timeout,
+                rcode: None,
+                addrs: vec![],
+                public_name_private_ip: false,
+                iface_index: 1,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c08_sys_dns_1".into()),
+            check: CheckId::C08,
+            scope: Scope {
+                family: Some(Family::V4),
+                target: Some(TargetId("example.com".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 10,
+            timeout_ms: 4000,
+            status: CheckStatus::Failed,
+            observation: Observation::DnsSystem {
+                name: HostName("example.com".into()),
+                is_target: false,
+                outcome: DnsOutcomeKind::Timeout,
+                rcode: None,
+                addrs: vec![],
+                public_name_private_ip: false,
+                iface_index: 1,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c10_ctrl_tcp_0".into()),
+            check: CheckId::C10,
+            scope: Scope {
+                family: Some(Family::V4),
+                target: Some(TargetId("1.1.1.1:443".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 5,
+            timeout_ms: 3000,
+            status: CheckStatus::Ok,
+            observation: Observation::Tcp {
+                target: SensitiveIp("1.1.1.1".parse().unwrap()),
+                port: 443,
+                is_control: true,
+                is_user_target: false,
+                is_unc_445: false,
+                outcome: TcpResultKind::Ok,
+                rtt_ms: Some(5),
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c11_ctrl_https_0".into()),
+            check: CheckId::C11,
+            scope: Scope {
+                family: Some(Family::V4),
+                target: Some(TargetId("https://example.com/".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 10,
+            timeout_ms: 8000,
+            status: CheckStatus::Ok,
+            observation: Observation::Http {
+                url: UrlValue("https://example.com/".into()),
+                is_control_http: false,
+                is_control_https: true,
+                is_user_target: false,
+                via_proxy: false,
+                status_code: Some(200),
+                control_match: None,
+                redirect: false,
+                tls_error: TlsErrorKind::None,
+                proxy_connect: ProxyConnectKind::None,
+                date_skew_s: Some(0),
+                location_header: None,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+    ];
+
+    let rep = analyze(
+        &results,
+        &cfg,
+        ReachLevel::None,
+        None,
+        false,
+        vec![],
+        0,
+    );
+
+    // Active H09: contains c08_* and a local-path ID, does NOT contain unrelated c11_ctrl_https_0.
+    let h09 = find(&rep, RuleId::H09).expect("H09 must be present");
+    assert_eq!(h09.state, HypothesisState::Active);
+    assert!(
+        h09.evidence.iter().any(|e| e.0.starts_with("c08_")),
+        "H09.evidence must include c08_*: {:?}",
+        h09.evidence
+    );
+    assert!(
+        h09.evidence
+            .iter()
+            .any(|e| e.0.starts_with("c05_") || e.0.starts_with("c06_") || e.0.starts_with("c10_")),
+        "H09.evidence must include local-path ID: {:?}",
+        h09.evidence
+    );
+    assert!(
+        !h09.evidence.iter().any(|e| e.0.starts_with("c11_ctrl_https_")),
+        "H09.evidence must NOT include unrelated c11_ctrl_https_*: {:?}",
+        h09.evidence
+    );
+
+    // Refuted H05: contradictions non-empty and contains c05_* / c06_*.
+    let h05 = find(&rep, RuleId::H05).expect("H05 must be present");
+    assert_eq!(h05.state, HypothesisState::Refuted);
+    assert!(
+        h05.contradictions.iter().any(|c| c.0.starts_with("c05_")),
+        "H05.contradictions must include c05_*: {:?}",
+        h05.contradictions
+    );
+    assert!(
+        h05.contradictions.iter().any(|c| c.0.starts_with("c06_")),
+        "H05.contradictions must include c06_*: {:?}",
+        h05.contradictions
+    );
+
+    // Refuted H13: contradictions non-empty and contains c11_ctrl_https_*.
+    let h13 = find(&rep, RuleId::H13).expect("H13 must be present");
+    assert_eq!(h13.state, HypothesisState::Refuted);
+    assert!(
+        h13.contradictions
+            .iter()
+            .any(|c| c.0.starts_with("c11_ctrl_https_")),
+        "H13.contradictions must include c11_ctrl_https_*: {:?}",
+        h13.contradictions
+    );
+
+    // Weakened H04 (duplicate IP + beyond_gw_ok): contradictions contains c10_*.
+    let h04 = find(&rep, RuleId::H04).expect("H04 must be present");
+    assert_eq!(h04.state, HypothesisState::Active);
+    assert_eq!(h04.confidence, Some(Confidence::Medium));
+    assert!(
+        h04.contradictions.iter().any(|c| c.0.starts_with("c10_")),
+        "H04.contradictions must include c10_* weakening evidence: {:?}",
+        h04.contradictions
+    );
+
+    // NotChecked H17 (MTU not checked): missing non-empty and describes Russian condition.
+    let h17 = find(&rep, RuleId::H17).expect("H17 must be present");
+    assert_eq!(h17.state, HypothesisState::NotChecked);
+    assert!(
+        !h17.missing.is_empty(),
+        "H17.missing must be non-empty when MTU was not checked"
+    );
+    assert!(
+        h17.missing.iter().any(|m| m.contains("MTU")),
+        "H17.missing should describe MTU in Russian: {:?}",
+        h17.missing
+    );
+
+    // NotChecked H03 (dhcp_on == Unknown): missing non-empty and describes DHCP in Russian.
+    let f_h03_unk = Facts {
+        oper_up: Tri::True,
+        dhcp_on: Tri::Unknown,
+        ..Default::default()
+    };
+    let rep_h03 = eval(&f_h03_unk, &cfg);
+    let h03 = find(&rep_h03, RuleId::H03).expect("H03 must be present");
+    assert_eq!(h03.state, HypothesisState::NotChecked);
+    assert!(
+        h03.missing.iter().any(|m| m.contains("DHCP")),
+        "H03.missing should describe DHCP in Russian: {:?}",
+        h03.missing
+    );
+}

@@ -3,19 +3,96 @@ use std::ops::Not;
 
 use ns_model::{
     CheckResult, Confidence, DiagConfig, DiagnosisReport, Hypothesis, HypothesisState, Layer,
-    MsgKey, OverallStatus, ProxyConnectKind, ReachLevel, RuleId, Scenario, Strength, TargetSpec,
-    TcpResultKind, TlsErrorKind, Tri,
+    MsgKey, OverallStatus, ProxyConnectKind, ReachLevel, ResultId, RuleId, Scenario, Strength,
+    TargetSpec, TcpResultKind, TlsErrorKind, Tri,
 };
 
 use crate::facts::{Facts, extract_facts};
 use crate::rules::{RuleSpec, rules_catalog};
 
+struct SignEval {
+    pred: Tri,
+    strength: Strength,
+    group: &'static str,
+    evidence: Vec<ResultId>,
+    missing_label: &'static str,
+}
+
 struct EvalInput {
     require: Tri,
-    signs: Vec<(Tri, Strength, &'static str)>,
+    require_evidence: Vec<ResultId>,
+    require_missing: Vec<&'static str>,
+    signs: Vec<SignEval>,
     refute: Tri,
+    refute_evidence: Vec<ResultId>,
     weaken: Tri,
+    weaken_evidence: Vec<ResultId>,
     need_for_high: Tri,
+    need_for_high_missing: Vec<&'static str>,
+}
+
+fn merge_ev(lists: &[&[ResultId]]) -> Vec<ResultId> {
+    let mut out = Vec::new();
+    for list in lists {
+        out.extend(list.iter().cloned());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn push_missing_if_unknown(out: &mut Vec<&'static str>, pred: Tri, label: &'static str) {
+    if pred == Tri::Unknown && !label.is_empty() {
+        out.push(label);
+    }
+}
+
+fn local_path_ev(f: &Facts) -> Vec<ResultId> {
+    let fe = &f.fact_evidence;
+    let mut out = Vec::new();
+    if f.ext_ok() == Tri::True {
+        out.extend(fe.ext_tcp_ok.iter().cloned());
+    }
+    if f.gw_icmp_ok == Tri::True {
+        out.extend(fe.gw_icmp_ok.iter().cloned());
+    }
+    if f.gw_neigh_reachable == Tri::True {
+        out.extend(fe.gw_neigh_ok.iter().cloned());
+    }
+    if f.proxy_connect == ProxyConnectKind::Ok {
+        out.extend(fe.proxy_http.iter().cloned());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn web_ok_ev(f: &Facts) -> Vec<ResultId> {
+    let fe = &f.fact_evidence;
+    let mut out = Vec::new();
+    if f.control_http_match == Tri::True {
+        out.extend(fe.control_http.iter().cloned());
+    }
+    if f.web_ok == Tri::True
+        && (f.tls_error == Some(TlsErrorKind::None) || f.control_http_match != Tri::True)
+    {
+        out.extend(fe.https.iter().cloned());
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn tunnel_dns_fail_ev(f: &Facts) -> Vec<ResultId> {
+    let mut out: Vec<ResultId> = f
+        .dns_servers
+        .iter()
+        .filter(|d| d.is_tunnel && d.ok == Tri::False)
+        .map(|d| d.result_id.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn weaken_one(c: Confidence) -> Confidence {
@@ -30,14 +107,14 @@ fn compute_confidence(input: &EvalInput, max: Confidence) -> Option<Confidence> 
     let mut char_groups: BTreeSet<&'static str> = BTreeSet::new();
     let mut has_indirect = false;
 
-    for &(pred, strength, group) in &input.signs {
-        if pred != Tri::True {
+    for sign in &input.signs {
+        if sign.pred != Tri::True {
             continue;
         }
-        match strength {
+        match sign.strength {
             Strength::Direct => has_direct = true,
             Strength::Characteristic => {
-                char_groups.insert(group);
+                char_groups.insert(sign.group);
             }
             Strength::Indirect => has_indirect = true,
         }
@@ -64,93 +141,292 @@ fn compute_confidence(input: &EvalInput, max: Confidence) -> Option<Confidence> 
 }
 
 fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
+    let fe = &f.fact_evidence;
     match id {
-        RuleId::H01 => EvalInput {
-            require: f.selected,
-            signs: vec![
-                (f.admin_up.not(), Strength::Direct, "adapter"),
-                (f.device_error, Strength::Direct, "adapter"),
-            ],
-            refute: f.oper_up,
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
-        RuleId::H02 => EvalInput {
-            require: f.selected.and(f.admin_up),
-            signs: vec![(f.media_up.not(), Strength::Direct, "adapter")],
-            refute: f.oper_up,
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
-        RuleId::H03 => EvalInput {
-            require: f.oper_up.and(f.dhcp_on),
-            signs: vec![
-                (f.apipa, Strength::Direct, "address"),
-                (f.ip_usable.not(), Strength::Characteristic, "address"),
-                (f.dhcp_event, Strength::Characteristic, "events"),
-            ],
-            refute: f.ip_usable.and(f.lease_valid),
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
-        RuleId::H04 => EvalInput {
-            require: f.oper_up,
-            signs: vec![
-                (f.ip_duplicate, Strength::Direct, "address"),
-                (f.ip_conflict_event, Strength::Characteristic, "events"),
-                (
-                    f.gw_in_prefix.not().and(f.gw_icmp_ok.not()),
-                    Strength::Characteristic,
-                    "route",
-                ),
-            ],
-            refute: Tri::False,
-            weaken: f.beyond_gw_ok,
-            need_for_high: Tri::True,
-        },
-        RuleId::H05 => EvalInput {
-            require: Tri::all([
+        RuleId::H01 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(&mut req_miss, f.selected, "информация об адаптерах (C01)");
+            EvalInput {
+                require: f.selected,
+                require_evidence: fe.adapter.clone(),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.admin_up.not(),
+                        strength: Strength::Direct,
+                        group: "adapter",
+                        evidence: fe.adapter.clone(),
+                        missing_label: "административное состояние адаптера (C01)",
+                    },
+                    SignEval {
+                        pred: f.device_error,
+                        strength: Strength::Direct,
+                        group: "adapter",
+                        evidence: fe.device_states.clone(),
+                        missing_label: "состояние устройств в системе (C02)",
+                    },
+                ],
+                refute: f.oper_up,
+                refute_evidence: fe.adapter.clone(),
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
+        RuleId::H02 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(&mut req_miss, f.selected, "информация об адаптерах (C01)");
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.admin_up,
+                "административное состояние адаптера (C01)",
+            );
+            EvalInput {
+                require: f.selected.and(f.admin_up),
+                require_evidence: fe.adapter.clone(),
+                require_missing: req_miss,
+                signs: vec![SignEval {
+                    pred: f.media_up.not(),
+                    strength: Strength::Direct,
+                    group: "adapter",
+                    evidence: fe.adapter.clone(),
+                    missing_label: "статус физического подключения адаптера (C01)",
+                }],
+                refute: f.oper_up,
+                refute_evidence: fe.adapter.clone(),
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
+        RuleId::H03 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.oper_up,
+                "рабочее состояние адаптера (C01)",
+            );
+            push_missing_if_unknown(&mut req_miss, f.dhcp_on, "режим DHCP адаптера (C01)");
+            EvalInput {
+                require: f.oper_up.and(f.dhcp_on),
+                require_evidence: fe.adapter.clone(),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.apipa,
+                        strength: Strength::Direct,
+                        group: "address",
+                        evidence: fe.adapter.clone(),
+                        missing_label: "IPv4-адрес адаптера (C01)",
+                    },
+                    SignEval {
+                        pred: f.ip_usable.not(),
+                        strength: Strength::Characteristic,
+                        group: "address",
+                        evidence: fe.adapter.clone(),
+                        missing_label: "пригодный IP-адрес адаптера (C01)",
+                    },
+                    SignEval {
+                        pred: f.dhcp_event,
+                        strength: Strength::Characteristic,
+                        group: "events",
+                        evidence: fe.events.clone(),
+                        missing_label: "события DHCP в журнале (C17)",
+                    },
+                ],
+                refute: f.ip_usable.and(f.lease_valid),
+                refute_evidence: fe.adapter.clone(),
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
+        RuleId::H04 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.oper_up,
+                "рабочее состояние адаптера (C01)",
+            );
+            EvalInput {
+                require: f.oper_up,
+                require_evidence: fe.adapter.clone(),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.ip_duplicate,
+                        strength: Strength::Direct,
+                        group: "address",
+                        evidence: fe.adapter.clone(),
+                        missing_label: "статус дубликата IP-адреса (C01)",
+                    },
+                    SignEval {
+                        pred: f.ip_conflict_event,
+                        strength: Strength::Characteristic,
+                        group: "events",
+                        evidence: fe.events.clone(),
+                        missing_label: "события конфликта IP в журнале (C17)",
+                    },
+                    SignEval {
+                        pred: f.gw_in_prefix.not().and(f.gw_icmp_ok.not()),
+                        strength: Strength::Characteristic,
+                        group: "route",
+                        evidence: merge_ev(&[&fe.route, &fe.gw_icmp_fail]),
+                        missing_label: "принадлежность шлюза подсети или ответ шлюза (C04/C06)",
+                    },
+                ],
+                refute: Tri::False,
+                refute_evidence: vec![],
+                weaken: f.beyond_gw_ok,
+                weaken_evidence: fe.ext_tcp_ok.clone(),
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
+        RuleId::H05 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
                 f.ip_usable,
-                f.route_found,
+                "пригодный IP-адрес адаптера (C01)",
+            );
+            push_missing_if_unknown(&mut req_miss, f.route_found, "маршрут (C04)");
+            push_missing_if_unknown(
+                &mut req_miss,
                 f.has_gateway,
-                f.via_tunnel.not(),
-            ]),
-            signs: vec![
-                (f.gw_neigh_failed, Strength::Direct, "neighbor"),
-                (f.gw_icmp_ok.not(), Strength::Indirect, "icmp"),
-                (f.ext_ok().not(), Strength::Indirect, "transport"),
-            ],
-            refute: Tri::any([f.beyond_gw_ok, f.gw_icmp_ok, f.gw_neigh_reachable]),
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
+                "наличие шлюза в маршруте (C04)",
+            );
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.via_tunnel,
+                "признак туннельного маршрута (C04)",
+            );
+            let mut refute_ev = Vec::new();
+            if f.beyond_gw_ok == Tri::True {
+                refute_ev.extend(fe.ext_tcp_ok.iter().cloned());
+            }
+            if f.gw_icmp_ok == Tri::True {
+                refute_ev.extend(fe.gw_icmp_ok.iter().cloned());
+            }
+            if f.gw_neigh_reachable == Tri::True {
+                refute_ev.extend(fe.gw_neigh_ok.iter().cloned());
+            }
+            refute_ev.sort();
+            refute_ev.dedup();
+            EvalInput {
+                require: Tri::all([
+                    f.ip_usable,
+                    f.route_found,
+                    f.has_gateway,
+                    f.via_tunnel.not(),
+                ]),
+                require_evidence: merge_ev(&[&fe.adapter, &fe.route]),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.gw_neigh_failed,
+                        strength: Strength::Direct,
+                        group: "neighbor",
+                        evidence: fe.gw_neigh_fail.clone(),
+                        missing_label: "состояние соседа шлюза (C05)",
+                    },
+                    SignEval {
+                        pred: f.gw_icmp_ok.not(),
+                        strength: Strength::Indirect,
+                        group: "icmp",
+                        evidence: fe.gw_icmp_fail.clone(),
+                        missing_label: "проверка ICMP до шлюза (C06)",
+                    },
+                    SignEval {
+                        pred: f.ext_ok().not(),
+                        strength: Strength::Indirect,
+                        group: "transport",
+                        evidence: fe.ext_tcp_fail.clone(),
+                        missing_label: "внешние контрольные TCP-пробы (C10)",
+                    },
+                ],
+                refute: Tri::any([f.beyond_gw_ok, f.gw_icmp_ok, f.gw_neigh_reachable]),
+                refute_evidence: refute_ev,
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
         RuleId::H06 => EvalInput {
             require: Tri::from_bool(f.target_is_set || f.external_allowed),
-            signs: vec![(f.route_found.not(), Strength::Direct, "route")],
+            require_evidence: vec![],
+            require_missing: vec![],
+            signs: vec![SignEval {
+                pred: f.route_found.not(),
+                strength: Strength::Direct,
+                group: "route",
+                evidence: fe.route.clone(),
+                missing_label: "поиск маршрута (C04)",
+            }],
             refute: f.route_found,
+            refute_evidence: fe.route.clone(),
             weaken: Tri::False,
+            weaken_evidence: vec![],
             need_for_high: Tri::True,
+            need_for_high_missing: vec![],
         },
         RuleId::H07 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(&mut req_miss, f.route_found, "маршрут (C04)");
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.via_tunnel,
+                "признак туннельного маршрута (C04)",
+            );
             let tgt_fail = Tri::from_bool(matches!(
                 f.tgt_tcp,
                 Some(TcpResultKind::Timeout | TcpResultKind::Unreachable)
             ));
-            let refute = if f.target_is_set {
-                Tri::from_bool(f.tgt_tcp == Some(TcpResultKind::Ok))
+            let (refute, refute_evidence) = if f.target_is_set {
+                (
+                    Tri::from_bool(f.tgt_tcp == Some(TcpResultKind::Ok)),
+                    fe.tgt_tcp.clone(),
+                )
             } else {
-                f.ext_ok()
+                (f.ext_ok(), fe.ext_tcp_ok.clone())
             };
             EvalInput {
                 require: f.route_found.and(f.via_tunnel),
+                require_evidence: fe.route.clone(),
+                require_missing: req_miss,
                 signs: vec![
-                    (tgt_fail, Strength::Characteristic, "transport"),
-                    (f.ext_fail_ge_2(), Strength::Characteristic, "transport"),
-                    (f.tunnel_dns_failed(), Strength::Characteristic, "dns"),
+                    SignEval {
+                        pred: tgt_fail,
+                        strength: Strength::Characteristic,
+                        group: "transport",
+                        evidence: fe.tgt_tcp.clone(),
+                        missing_label: "TCP-проба до цели (C10)",
+                    },
+                    SignEval {
+                        pred: f.ext_fail_ge_2(),
+                        strength: Strength::Characteristic,
+                        group: "transport",
+                        evidence: fe.ext_tcp_fail.clone(),
+                        missing_label: "внешние контрольные TCP-пробы (C10)",
+                    },
+                    SignEval {
+                        pred: f.tunnel_dns_failed(),
+                        strength: Strength::Characteristic,
+                        group: "dns",
+                        evidence: tunnel_dns_fail_ev(f),
+                        missing_label: "прямая проверка DNS туннеля (C09)",
+                    },
                 ],
                 refute,
+                refute_evidence,
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H08 => {
@@ -159,6 +435,29 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             } else {
                 f.control_route_found
             };
+            let h08_route_ev = if f.control_route_found == Tri::Unknown {
+                &fe.route
+            } else {
+                &fe.control_route
+            };
+            let local_ev = local_path_ev(f);
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(&mut req_miss, h08_route_found, "контрольный маршрут (C04)");
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.local_path_ok(),
+                "проверка локального пути к шлюзу (C05/C06/C10)",
+            );
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.proxy_applies.not(),
+                "конфигурация и сценарий PAC прокси (C07)",
+            );
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.ext_fail_eq_3(),
+                "три внешние контрольные TCP-пробы (C10)",
+            );
             EvalInput {
                 require: Tri::all([
                     Tri::from_bool(f.external_allowed),
@@ -167,39 +466,116 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                     f.proxy_applies.not(),
                     f.ext_fail_eq_3(),
                 ]),
+                require_evidence: merge_ev(&[
+                    h08_route_ev,
+                    &local_ev,
+                    &fe.proxy_cfg,
+                    &fe.pac,
+                    &fe.ext_tcp_fail,
+                ]),
+                require_missing: req_miss,
                 signs: vec![
-                    (f.ext_fail_eq_3(), Strength::Characteristic, "transport"),
-                    (f.control_http_failed, Strength::Characteristic, "http"),
-                    (f.ncsi_internet.not(), Strength::Indirect, "ncsi"),
+                    SignEval {
+                        pred: f.ext_fail_eq_3(),
+                        strength: Strength::Characteristic,
+                        group: "transport",
+                        evidence: fe.ext_tcp_fail.clone(),
+                        missing_label: "три внешние контрольные TCP-пробы (C10)",
+                    },
+                    SignEval {
+                        pred: f.control_http_failed,
+                        strength: Strength::Characteristic,
+                        group: "http",
+                        evidence: fe.control_http.clone(),
+                        missing_label: "контрольный HTTP-запрос (C11)",
+                    },
+                    SignEval {
+                        pred: f.ncsi_internet.not(),
+                        strength: Strength::Indirect,
+                        group: "ncsi",
+                        evidence: fe.ncsi.clone(),
+                        missing_label: "статус NCSI (C12)",
+                    },
                 ],
                 refute: f.web_ok,
+                refute_evidence: web_ok_ev(f),
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
-        RuleId::H09 => EvalInput {
-            require: f.local_path_ok(),
-            signs: vec![(f.sys_dns_down(), Strength::Direct, "dns")],
-            refute: Tri::from_bool(f.sys_ok_count >= 1),
-            weaken: f.proxy_path_ok,
-            need_for_high: Tri::True,
-        },
+        RuleId::H09 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.local_path_ok(),
+                "проверка локального пути (C05/C06/C10)",
+            );
+            EvalInput {
+                require: f.local_path_ok(),
+                require_evidence: local_path_ev(f),
+                require_missing: req_miss,
+                signs: vec![SignEval {
+                    pred: f.sys_dns_down(),
+                    strength: Strength::Direct,
+                    group: "dns",
+                    evidence: fe.sys_dns_fail.clone(),
+                    missing_label: "системные DNS-запросы (C08)",
+                }],
+                refute: Tri::from_bool(f.sys_ok_count >= 1),
+                refute_evidence: fe.sys_dns_ok.clone(),
+                weaken: f.proxy_path_ok,
+                weaken_evidence: fe.proxy_http.clone(),
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
         RuleId::H10 => {
             let any_server_down = Tri::any(f.dns_servers.iter().map(|s| s.ok.not()));
             let any_server_checked = !f.dns_servers.is_empty();
+            let failing_ev: Vec<ResultId> = f
+                .dns_servers
+                .iter()
+                .filter(|s| s.ok == Tri::False)
+                .map(|s| s.result_id.clone())
+                .collect();
+            let ok_ev: Vec<ResultId> = f
+                .dns_servers
+                .iter()
+                .filter(|s| s.ok == Tri::True)
+                .map(|s| s.result_id.clone())
+                .collect();
             EvalInput {
                 require: Tri::from_bool(any_server_checked),
-                signs: vec![(any_server_down, Strength::Direct, "dns")],
+                require_evidence: vec![],
+                require_missing: vec![],
+                signs: vec![SignEval {
+                    pred: any_server_down,
+                    strength: Strength::Direct,
+                    group: "dns",
+                    evidence: failing_ev,
+                    missing_label: "прямая проверка DNS-серверов (C09)",
+                }],
                 refute: if any_server_checked && f.dns_servers.iter().all(|s| s.ok == Tri::True) {
                     Tri::True
                 } else {
                     Tri::False
                 },
+                refute_evidence: ok_ev,
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H11 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.proxy_applies,
+                "конфигурация и сценарий PAC прокси (C07)",
+            );
             let p_conn_fail = Tri::from_bool(matches!(
                 f.proxy_connect,
                 ProxyConnectKind::Refused | ProxyConnectKind::Timeout | ProxyConnectKind::Dns
@@ -208,15 +584,44 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             let p_407 = Tri::from_bool(f.proxy_status == Some(407));
             EvalInput {
                 require: f.proxy_applies,
+                require_evidence: merge_ev(&[&fe.proxy_cfg, &fe.pac]),
+                require_missing: req_miss,
                 signs: vec![
-                    (p_conn_fail, Strength::Direct, "proxy"),
-                    (p_5xx, Strength::Characteristic, "proxy"),
-                    (f.pac_error, Strength::Characteristic, "proxy"),
-                    (p_407, Strength::Indirect, "proxy"),
+                    SignEval {
+                        pred: p_conn_fail,
+                        strength: Strength::Direct,
+                        group: "proxy",
+                        evidence: fe.proxy_http.clone(),
+                        missing_label: "подключение к прокси-серверу (C11)",
+                    },
+                    SignEval {
+                        pred: p_5xx,
+                        strength: Strength::Characteristic,
+                        group: "proxy",
+                        evidence: fe.proxy_http.clone(),
+                        missing_label: "код ответа прокси-сервера (C11)",
+                    },
+                    SignEval {
+                        pred: f.pac_error,
+                        strength: Strength::Characteristic,
+                        group: "proxy",
+                        evidence: fe.pac.clone(),
+                        missing_label: "загрузка и разбор сценария PAC (C07)",
+                    },
+                    SignEval {
+                        pred: p_407,
+                        strength: Strength::Indirect,
+                        group: "proxy",
+                        evidence: fe.proxy_http.clone(),
+                        missing_label: "проверка аутентификации прокси (C11)",
+                    },
                 ],
                 refute: f.proxy_path_ok,
+                refute_evidence: fe.proxy_http.clone(),
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H12 => {
@@ -227,28 +632,80 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             } else {
                 Tri::True
             };
+            let mut req_miss = Vec::new();
+            if f.target_is_set && f.target_is_name {
+                push_missing_if_unknown(
+                    &mut req_miss,
+                    name_ok_or_ip,
+                    "разрешение имени цели (C08)",
+                );
+            }
+            push_missing_if_unknown(&mut req_miss, f.route_found, "маршрут до цели (C04)");
+            let req_ev = if f.target_is_name {
+                merge_ev(&[&fe.tgt_dns, &fe.route])
+            } else {
+                fe.route.clone()
+            };
             let tcp_refused = Tri::from_bool(f.tgt_tcp == Some(TcpResultKind::Refused));
             let tcp_timeout = Tri::from_bool(f.tgt_tcp == Some(TcpResultKind::Timeout));
             let refute = Tri::from_bool(
                 f.tgt_tcp == Some(TcpResultKind::Ok)
                     || (f.tgt_http_via_proxy && f.tgt_http_status.is_some()),
             );
+            let mut refute_ev = Vec::new();
+            if f.tgt_tcp == Some(TcpResultKind::Ok) {
+                refute_ev.extend(fe.tgt_tcp.iter().cloned());
+            }
+            if f.tgt_http_via_proxy && f.tgt_http_status.is_some() {
+                refute_ev.extend(fe.tgt_http.iter().cloned());
+            }
+            refute_ev.sort();
+            refute_ev.dedup();
             EvalInput {
                 require: Tri::all([
                     Tri::from_bool(f.target_is_set),
                     name_ok_or_ip,
                     f.route_found,
                 ]),
+                require_evidence: req_ev,
+                require_missing: req_miss,
                 signs: vec![
-                    (tcp_refused, Strength::Direct, "transport"),
-                    (tcp_timeout, Strength::Characteristic, "transport"),
+                    SignEval {
+                        pred: tcp_refused,
+                        strength: Strength::Direct,
+                        group: "transport",
+                        evidence: fe.tgt_tcp.clone(),
+                        missing_label: "TCP-проба до цели (C10)",
+                    },
+                    SignEval {
+                        pred: tcp_timeout,
+                        strength: Strength::Characteristic,
+                        group: "transport",
+                        evidence: fe.tgt_tcp.clone(),
+                        missing_label: "TCP-проба до цели (C10)",
+                    },
                 ],
                 refute,
+                refute_evidence: refute_ev,
                 weaken: f.via_tunnel,
+                weaken_evidence: fe.route.clone(),
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H13 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.connection_established,
+                "установка HTTP/HTTPS-соединения (C11)",
+            );
+            let tls_ev = merge_ev(&[&fe.https, &fe.tgt_http]);
+            let req_ev = if tls_ev.is_empty() {
+                merge_ev(&[&fe.control_http, &fe.proxy_http])
+            } else {
+                tls_ev.clone()
+            };
             let has_tls_err = Tri::from_bool(matches!(
                 f.tls_error,
                 Some(
@@ -263,13 +720,30 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             let refute = Tri::from_bool(f.tls_error == Some(TlsErrorKind::None));
             EvalInput {
                 require: f.connection_established,
+                require_evidence: req_ev,
+                require_missing: req_miss,
                 signs: vec![
-                    (has_tls_err, Strength::Direct, "tls"),
-                    (bad_clock, Strength::Characteristic, "time"),
+                    SignEval {
+                        pred: has_tls_err,
+                        strength: Strength::Direct,
+                        group: "tls",
+                        evidence: tls_ev.clone(),
+                        missing_label: "результат TLS-рукопожатия (C11)",
+                    },
+                    SignEval {
+                        pred: bad_clock,
+                        strength: Strength::Characteristic,
+                        group: "time",
+                        evidence: fe.clock.clone(),
+                        missing_label: "сравнение системных часов (C11/C13)",
+                    },
                 ],
                 refute,
+                refute_evidence: tls_ev,
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H14 => {
@@ -278,19 +752,34 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                 f.control_http_mismatch,
                 f.control_http_redirect,
             ]);
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(&mut req_miss, ctl_ran, "контрольный HTTP-запрос (C11)");
             EvalInput {
                 require: ctl_ran,
+                require_evidence: fe.control_http.clone(),
+                require_missing: req_miss,
                 signs: vec![
-                    (
-                        f.control_http_mismatch.or(f.control_http_redirect),
-                        Strength::Characteristic,
-                        "http",
-                    ),
-                    (f.public_name_private_ip, Strength::Indirect, "dns"),
+                    SignEval {
+                        pred: f.control_http_mismatch.or(f.control_http_redirect),
+                        strength: Strength::Characteristic,
+                        group: "http",
+                        evidence: fe.control_http.clone(),
+                        missing_label: "ответ контрольного HTTP-запроса (C11)",
+                    },
+                    SignEval {
+                        pred: f.public_name_private_ip,
+                        strength: Strength::Indirect,
+                        group: "dns",
+                        evidence: fe.sys_dns_ok.clone(),
+                        missing_label: "проверка подмены публичного имени в DNS (C08)",
+                    },
                 ],
                 refute: f.control_http_match,
+                refute_evidence: fe.control_http.clone(),
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H15 => {
@@ -314,18 +803,55 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             } else {
                 has_task_path_failure
             };
+            let denied_ev = if fe.ext_tcp_fail.is_empty() && fe.tgt_tcp.is_empty() {
+                fe.v6.clone()
+            } else {
+                merge_ev(&[&fe.ext_tcp_fail, &fe.tgt_tcp])
+            };
+            let mut req_ev = Vec::new();
+            if f.policy_denied == Tri::True {
+                req_ev.extend(denied_ev.iter().cloned());
+            }
+            if f.policy_event == Tri::True {
+                req_ev.extend(fe.events.iter().cloned());
+            }
+            req_ev.sort();
+            req_ev.dedup();
             EvalInput {
                 require: req,
+                require_evidence: req_ev,
+                require_missing: vec![],
                 signs: vec![
-                    (f.policy_denied, Strength::Characteristic, "transport"),
-                    (f.policy_event, Strength::Characteristic, "events"),
+                    SignEval {
+                        pred: f.policy_denied,
+                        strength: Strength::Characteristic,
+                        group: "transport",
+                        evidence: denied_ev,
+                        missing_label: "признак отказа политики при TCP-подключении (C10)",
+                    },
+                    SignEval {
+                        pred: f.policy_event,
+                        strength: Strength::Characteristic,
+                        group: "events",
+                        evidence: fe.events.clone(),
+                        missing_label: "события блокировки политикой в журнале (C17)",
+                    },
                 ],
                 refute: same_op_ok,
+                refute_evidence: vec![],
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
         RuleId::H16 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.oper_up,
+                "рабочее состояние адаптера (C01)",
+            );
             let weak_rssi = Tri::from_bool(f.rssi_dbm.is_some_and(|r| r <= -75));
             let high_loss = Tri::from_bool(
                 f.gw_icmp_sent >= 10
@@ -334,30 +860,70 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             );
             EvalInput {
                 require: f.oper_up,
+                require_evidence: fe.adapter.clone(),
+                require_missing: req_miss,
                 signs: vec![
-                    (f.errors_growing, Strength::Characteristic, "adapter"),
-                    (weak_rssi, Strength::Characteristic, "radio"),
-                    (high_loss, Strength::Indirect, "icmp"),
+                    SignEval {
+                        pred: f.errors_growing,
+                        strength: Strength::Characteristic,
+                        group: "adapter",
+                        evidence: fe.counters.clone(),
+                        missing_label: "динамика счётчиков ошибок адаптера (C16)",
+                    },
+                    SignEval {
+                        pred: weak_rssi,
+                        strength: Strength::Characteristic,
+                        group: "radio",
+                        evidence: fe.wifi.clone(),
+                        missing_label: "уровень сигнала Wi-Fi (C14)",
+                    },
+                    SignEval {
+                        pred: high_loss,
+                        strength: Strength::Indirect,
+                        group: "icmp",
+                        evidence: merge_ev(&[&fe.gw_icmp_ok, &fe.gw_icmp_fail]),
+                        missing_label: "серия ICMP-запросов до шлюза (C06)",
+                    },
                 ],
                 refute: Tri::False,
+                refute_evidence: vec![],
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
-        RuleId::H17 => EvalInput {
-            require: f.mtu_small_ok,
-            signs: vec![
-                (f.mtu_too_big, Strength::Direct, "mtu"),
-                (
-                    f.mtu_large_fails.and(f.mtu_too_big.not()),
-                    Strength::Characteristic,
-                    "mtu",
-                ),
-            ],
-            refute: f.mtu_full_ok,
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
+        RuleId::H17 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(&mut req_miss, f.mtu_small_ok, "проверка Path MTU (C18)");
+            EvalInput {
+                require: f.mtu_small_ok,
+                require_evidence: fe.mtu.clone(),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.mtu_too_big,
+                        strength: Strength::Direct,
+                        group: "mtu",
+                        evidence: fe.mtu.clone(),
+                        missing_label: "ответ ICMP о превышении MTU (C18)",
+                    },
+                    SignEval {
+                        pred: f.mtu_large_fails.and(f.mtu_too_big.not()),
+                        strength: Strength::Characteristic,
+                        group: "mtu",
+                        evidence: fe.mtu.clone(),
+                        missing_label: "результат крупных DF-пакетов Path MTU (C18)",
+                    },
+                ],
+                refute: f.mtu_full_ok,
+                refute_evidence: fe.mtu.clone(),
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
         RuleId::H18 => {
             let both_checked = f.v4_ok != Tri::Unknown && f.v6_ok != Tri::Unknown;
             let one_failed = if both_checked {
@@ -365,57 +931,170 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             } else {
                 Tri::Unknown
             };
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.v6_global,
+                "глобальный IPv6-адрес адаптера (C01)",
+            );
+            push_missing_if_unknown(
+                &mut req_miss,
+                Tri::from_bool(both_checked),
+                "проверки обоих стеков IPv4 и IPv6 (C10/C11)",
+            );
+            let stack_ev = merge_ev(&[&fe.v4, &fe.v6]);
             EvalInput {
                 require: f.v6_global.and(Tri::from_bool(both_checked)),
-                signs: vec![(one_failed, Strength::Direct, "transport")],
+                require_evidence: merge_ev(&[&fe.adapter, &stack_ev]),
+                require_missing: req_miss,
+                signs: vec![SignEval {
+                    pred: one_failed,
+                    strength: Strength::Direct,
+                    group: "transport",
+                    evidence: stack_ev.clone(),
+                    missing_label: "результат сравнительных проб IPv4 и IPv6 (C10/C11)",
+                }],
                 refute: f.v4_ok.and(f.v6_ok),
+                refute_evidence: stack_ev,
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
-        RuleId::H19 => EvalInput {
-            require: f.ncsi_internet.not(),
-            signs: vec![
-                (f.ext_ok_ge_2(), Strength::Direct, "transport"),
-                (f.web_ok, Strength::Direct, "http"),
-            ],
-            refute: f.ncsi_internet,
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
+        RuleId::H19 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.ncsi_internet,
+                "статус NCSI Windows (C12)",
+            );
+            EvalInput {
+                require: f.ncsi_internet.not(),
+                require_evidence: fe.ncsi.clone(),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.ext_ok_ge_2(),
+                        strength: Strength::Direct,
+                        group: "transport",
+                        evidence: fe.ext_tcp_ok.clone(),
+                        missing_label: "внешние контрольные TCP-пробы (C10)",
+                    },
+                    SignEval {
+                        pred: f.web_ok,
+                        strength: Strength::Direct,
+                        group: "http",
+                        evidence: web_ok_ev(f),
+                        missing_label: "контрольные HTTP/HTTPS-запросы (C11)",
+                    },
+                ],
+                refute: f.ncsi_internet,
+                refute_evidence: fe.ncsi.clone(),
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
         RuleId::H20 => {
             let has_dep_fail = Tri::from_bool(
                 f.service_stopped == Tri::True
                     || f.driver_event == Tri::True
                     || f.device_error == Tri::True,
             );
+            let mut req_ev = Vec::new();
+            if f.service_stopped == Tri::True {
+                req_ev.extend(fe.services.iter().cloned());
+            }
+            if f.driver_event == Tri::True {
+                req_ev.extend(fe.events.iter().cloned());
+            }
+            if f.device_error == Tri::True {
+                req_ev.extend(fe.device_states.iter().cloned());
+            }
+            req_ev.sort();
+            req_ev.dedup();
             EvalInput {
                 require: has_dep_fail,
+                require_evidence: req_ev,
+                require_missing: vec![],
                 signs: vec![
-                    (f.service_stopped, Strength::Direct, "service"),
-                    (f.driver_event, Strength::Characteristic, "events"),
+                    SignEval {
+                        pred: f.service_stopped,
+                        strength: Strength::Direct,
+                        group: "service",
+                        evidence: fe.services.clone(),
+                        missing_label: "состояние сетевых служб (C15)",
+                    },
+                    SignEval {
+                        pred: f.driver_event,
+                        strength: Strength::Characteristic,
+                        group: "events",
+                        evidence: fe.events.clone(),
+                        missing_label: "события ошибок драйвера в журнале (C17)",
+                    },
                 ],
                 refute: Tri::False,
+                refute_evidence: vec![],
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
-        RuleId::H21 => EvalInput {
-            require: f.domain_joined,
-            signs: vec![
-                (f.dc_found.not(), Strength::Characteristic, "dns"),
-                (f.dc_tcp_ok.not(), Strength::Characteristic, "transport"),
-            ],
-            refute: f.dc_found.and(f.dc_tcp_ok),
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
+        RuleId::H21 => {
+            let mut req_miss = Vec::new();
+            push_missing_if_unknown(
+                &mut req_miss,
+                f.domain_joined,
+                "признак членства в домене и проверка контроллера домена (C20)",
+            );
+            EvalInput {
+                require: f.domain_joined,
+                require_evidence: fe.dc.clone(),
+                require_missing: req_miss,
+                signs: vec![
+                    SignEval {
+                        pred: f.dc_found.not(),
+                        strength: Strength::Characteristic,
+                        group: "dns",
+                        evidence: fe.dc.clone(),
+                        missing_label: "поиск контроллера домена (C20)",
+                    },
+                    SignEval {
+                        pred: f.dc_tcp_ok.not(),
+                        strength: Strength::Characteristic,
+                        group: "transport",
+                        evidence: fe.dc.clone(),
+                        missing_label: "TCP-проверка контроллера домена (C20)",
+                    },
+                ],
+                refute: f.dc_found.and(f.dc_tcp_ok),
+                refute_evidence: fe.dc.clone(),
+                weaken: Tri::False,
+                weaken_evidence: vec![],
+                need_for_high: Tri::True,
+                need_for_high_missing: vec![],
+            }
+        }
         RuleId::H22 => EvalInput {
             require: Tri::from_bool(f.target_is_name),
-            signs: vec![(f.tgt_name_nxdomain, Strength::Direct, "dns")],
+            require_evidence: vec![],
+            require_missing: vec![],
+            signs: vec![SignEval {
+                pred: f.tgt_name_nxdomain,
+                strength: Strength::Direct,
+                group: "dns",
+                evidence: fe.tgt_dns.clone(),
+                missing_label: "разрешение имени цели в DNS (C08)",
+            }],
             refute: f.tgt_name_resolved,
+            refute_evidence: fe.tgt_dns.clone(),
             weaken: Tri::False,
+            weaken_evidence: vec![],
             need_for_high: Tri::True,
+            need_for_high_missing: vec![],
         },
         RuleId::H23 => {
             let bad_http = Tri::from_bool(matches!(
@@ -425,10 +1104,21 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             let refute = Tri::from_bool(f.tgt_http_status.is_some_and(|c| (200..300).contains(&c)));
             EvalInput {
                 require: Tri::from_bool(f.target_is_url && f.tgt_http_status.is_some()),
-                signs: vec![(bad_http, Strength::Direct, "http")],
+                require_evidence: fe.tgt_http.clone(),
+                require_missing: vec![],
+                signs: vec![SignEval {
+                    pred: bad_http,
+                    strength: Strength::Direct,
+                    group: "http",
+                    evidence: fe.tgt_http.clone(),
+                    missing_label: "код ответа целевого HTTP-ресурса (C11)",
+                }],
                 refute,
+                refute_evidence: fe.tgt_http.clone(),
                 weaken: Tri::False,
+                weaken_evidence: vec![],
                 need_for_high: Tri::True,
+                need_for_high_missing: vec![],
             }
         }
     }
@@ -488,6 +1178,52 @@ pub fn evaluate_facts(
             }
         }
 
+        let mut evidence = input.require_evidence.clone();
+        for sign in &input.signs {
+            if sign.pred == Tri::True {
+                evidence.extend(sign.evidence.iter().cloned());
+            }
+        }
+        evidence.sort();
+        evidence.dedup();
+
+        let mut contradictions = Vec::new();
+        if state == HypothesisState::Refuted {
+            contradictions.extend(input.refute_evidence.iter().cloned());
+        }
+        if input.weaken == Tri::True {
+            contradictions.extend(input.weaken_evidence.iter().cloned());
+        }
+        contradictions.sort();
+        contradictions.dedup();
+
+        let mut missing: Vec<String> = Vec::new();
+        if state != HypothesisState::Refuted {
+            if input.require == Tri::Unknown {
+                for &label in &input.require_missing {
+                    if !label.is_empty() {
+                        missing.push(label.to_owned());
+                    }
+                }
+            }
+            if input.need_for_high == Tri::Unknown {
+                for &label in &input.need_for_high_missing {
+                    if !label.is_empty() {
+                        missing.push(label.to_owned());
+                    }
+                }
+            }
+            if matches!(state, HypothesisState::Active | HypothesisState::NotChecked) {
+                for sign in &input.signs {
+                    if sign.pred == Tri::Unknown && !sign.missing_label.is_empty() {
+                        missing.push(sign.missing_label.to_owned());
+                    }
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+
         let affects_task = rule_affects_task(spec.id, spec.layer, config, f);
         hypotheses.push(Hypothesis {
             id: spec.id,
@@ -500,9 +1236,9 @@ pub fn evaluate_facts(
             affects_task,
             blocked_by: vec![],
             sub_hypotheses: vec![],
-            evidence: f.evidence_ids.clone(),
-            contradictions: vec![],
-            missing: vec![],
+            evidence,
+            contradictions,
+            missing,
             title: spec.title,
             advice: spec.advice,
         });
