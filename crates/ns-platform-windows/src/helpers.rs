@@ -175,9 +175,7 @@ pub fn select_source_addr_for_target(
                 IpAddr::V6(v6) if v6.is_unique_local() => Some(v6),
                 _ => None,
             });
-            global
-                .or(ula)
-                .map(|v6| (IpAddr::V6(v6), 0, adapter.luid))
+            global.or(ula).map(|v6| (IpAddr::V6(v6), 0, adapter.luid))
         }
     }
 }
@@ -354,7 +352,10 @@ mod tests {
             ),
             None
         );
-        assert_eq!(select_source_addr_for_target(&adapters, None, None, v4_dst), None);
+        assert_eq!(
+            select_source_addr_for_target(&adapters, None, None, v4_dst),
+            None
+        );
     }
 
     #[test]

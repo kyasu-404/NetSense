@@ -586,8 +586,7 @@ fn preserves_only_exact_builtin_control_urls_and_anonymizes_custom_paths_and_que
     }
 
     let u_example = UrlValue("https://example.com/CANARY_SECRET?token=CANARY_TOKEN".into());
-    let u_msft_q =
-        UrlValue("http://www.msftconnecttest.com/connecttest.txt?user=CANARY_Q".into());
+    let u_msft_q = UrlValue("http://www.msftconnecttest.com/connecttest.txt?user=CANARY_Q".into());
     let u_ya_p = UrlValue("https://ya.ru/private/CANARY_P".into());
 
     let t_example = TargetSpec::parse(&u_example.0).unwrap();
@@ -842,6 +841,79 @@ fn anonymized_mid_run_cancelled_recording_replays_cancelled() {
         out.limitations,
         out.policy_violations,
     );
+    assert!(
+        replay.missing_keys().is_empty(),
+        "unexpected missing replay keys: {:?}",
+        replay.missing_keys()
+    );
     assert!(out.cancelled);
     assert_eq!(diag.status, OverallStatus::InsufficientData);
+}
+
+#[test]
+fn anonymized_ipv6_tcp_connect_replays_without_leak_or_missing_keys() {
+    use ns_model::TcpResultKind;
+    use ns_platform::{OpCtx, Platform, RECORD_SCHEMA_VERSION, TcpOutcome, TcpRequest};
+    use std::time::{Duration, Instant};
+
+    let orig_ip = SensitiveIp(IpAddr::V6(ipv6("2001:db8::1")));
+    let orig_req = TcpRequest {
+        target: orig_ip,
+        port: 443,
+        source_iface: None,
+        timeout_ms: 3000,
+        attempt: 0,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Internet);
+    cfg.ipv6_targets = vec![orig_ip];
+
+    let mut rec = RecordingFile {
+        schema_version: RECORD_SCHEMA_VERSION,
+        config: cfg,
+        cancelled_at_start: false,
+        cancelled: false,
+        entries: vec![RecordedEntry {
+            key: RequestKey::tcp_connect(&orig_req),
+            duration_ms: 5,
+            value: RecordedValue::TcpOutcome(TcpOutcome {
+                outcome: TcpResultKind::Ok,
+                rtt_ms: Some(5),
+                path_iface: Some(Luid(1)),
+                local_ip: Some(SensitiveIp(IpAddr::V6(ipv6("2001:db8::10")))),
+            }),
+        }],
+    };
+
+    Anonymizer::new().anonymize_recording(&mut rec);
+    let anon_json = rec.to_json_pretty().unwrap();
+    assert!(
+        !anon_json.contains("2001:db8::1"),
+        "IPv6 target leaked in anonymized recording: {anon_json}"
+    );
+
+    let anon_ip = rec.config.ipv6_targets[0];
+    assert_ne!(anon_ip, orig_ip);
+    let anon_req = TcpRequest {
+        target: anon_ip,
+        port: 443,
+        source_iface: None,
+        timeout_ms: 3000,
+        attempt: 0,
+    };
+    let expected_key = RequestKey::tcp_connect(&anon_req);
+    assert_eq!(rec.entries[0].key, expected_key);
+
+    let replay = ReplayPlatform::from_recording(rec).unwrap();
+    let cx = OpCtx {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancel: CancellationToken::new(),
+    };
+    let res = replay.tcp_connect(anon_req, &cx);
+    assert!(res.is_ok(), "replayed IPv6 tcp_connect failed: {res:?}");
+    assert!(
+        replay.missing_keys().is_empty(),
+        "unexpected missing replay keys: {:?}",
+        replay.missing_keys()
+    );
 }

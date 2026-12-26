@@ -626,7 +626,15 @@ impl Anonymizer {
 
     fn anonymize_request_key(&mut self, key: &mut RequestKey) {
         if let Some(t) = &key.target {
-            key.target = Some(self.anonymize_target_id_str(t));
+            if key.op == "tcp_connect"
+                && let Some(idx) = t.rfind(':')
+                && let Ok(ip) = t[..idx].parse::<IpAddr>()
+                && let Ok(port) = t[idx + 1..].parse::<u16>()
+            {
+                key.target = Some(format!("{}:{port}", self.anonymize_ip(ip)));
+            } else {
+                key.target = Some(self.anonymize_target_id_str(t));
+            }
         }
         // В `dns_query` params содержит `server=<IP>`.
         if key.op == "dns_query"
@@ -732,7 +740,8 @@ impl Anonymizer {
                         let matches_ncsi = orig_ncsi_body
                             .as_deref()
                             .is_some_and(|exp| trimmed == exp.trim());
-                        let matches_default = trimmed == rec.config.control_http_expected_body.trim();
+                        let matches_default =
+                            trimmed == rec.config.control_http_expected_body.trim();
                         if orig_ncsi_override_active && matches_ncsi {
                             http.body = Some("NCSI-BODY".to_owned());
                         } else if matches_default {

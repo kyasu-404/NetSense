@@ -368,16 +368,18 @@ mod tests {
         let mut store = SettingsStore::load_from_path(PathBuf::from("nonexistent.json"));
         store.settings.control_https_urls = vec!["http://only-plain-http.example/".to_owned()];
         let cfg = store.to_diag_config(Scenario::Internet, RunMode::Quick, None, None, false);
-        assert!(cfg
-            .control_https_urls
-            .iter()
-            .all(|u| u.0.starts_with("https://")));
+        assert!(
+            cfg.control_https_urls
+                .iter()
+                .all(|u| u.0.starts_with("https://"))
+        );
         assert!(!cfg.control_https_urls.is_empty());
     }
 
     #[test]
     fn custom_settings_directory_persists_across_restart() {
-        let root = std::env::temp_dir().join(format!("netsense_dir_persist_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("netsense_dir_persist_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let exe_dir = root.join("exe_dir");
         let custom_dir = root.join("custom_dir");
@@ -399,7 +401,11 @@ mod tests {
         assert_eq!(store.path, custom_dir.join("netsense.json"));
 
         // Simulated restart:
-        let reloaded = SettingsStore::load_with_paths(exe_cfg.clone(), Some(pointer.clone()), Some(fallback.clone()));
+        let reloaded = SettingsStore::load_with_paths(
+            exe_cfg.clone(),
+            Some(pointer.clone()),
+            Some(fallback.clone()),
+        );
         assert_eq!(reloaded.path, custom_dir.join("netsense.json"));
         assert!(reloaded.settings.no_external);
 
@@ -461,7 +467,10 @@ mod tests {
         );
 
         let cfg = store.to_diag_config(Scenario::Internet, RunMode::Quick, None, None, false);
-        assert_eq!(cfg.control_https_urls, vec![UrlValue("https://ok.example/path".to_owned())]);
+        assert_eq!(
+            cfg.control_https_urls,
+            vec![UrlValue("https://ok.example/path".to_owned())]
+        );
         assert!(cfg.control_http_url.0.starts_with("http://"));
     }
 
@@ -484,7 +493,8 @@ mod tests {
 
     #[test]
     fn set_directory_to_nonexistent_dir_rolls_back_path_and_read_only_state() {
-        let root = std::env::temp_dir().join(format!("netsense_dir_rollback_{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("netsense_dir_rollback_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
 

@@ -653,9 +653,9 @@ pub fn extract_facts(
                             Some(Family::V6) => target_saw_v6 = true,
                             None => target_saw_dual = true,
                         }
-                        if f.tgt_tcp.is_none_or(|cur| {
-                            tcp_outcome_rank(*outcome) > tcp_outcome_rank(cur)
-                        }) {
+                        if f.tgt_tcp
+                            .is_none_or(|cur| tcp_outcome_rank(*outcome) > tcp_outcome_rank(cur))
+                        {
                             f.tgt_tcp = Some(*outcome);
                             f.tgt_tcp_ok = Tri::from_bool(*outcome == TcpResultKind::Ok);
                         }
@@ -934,7 +934,16 @@ pub fn extract_facts(
         }
     }
 
-    f.proxy_applies = if saw_http_via_proxy || saw_pac_applies_true {
+    f.proxy_applies = if saw_pac_applies_true {
+        Tri::True
+    } else if f.target_is_set
+        && saw_static_proxy
+        && saw_static_proxy_bypass
+        && saw_task_http_direct
+        && !f.tgt_http_via_proxy
+    {
+        Tri::False
+    } else if saw_http_via_proxy {
         Tri::True
     } else if saw_static_proxy && saw_static_proxy_bypass && saw_task_http_direct {
         Tri::False
@@ -958,7 +967,12 @@ pub fn extract_facts(
             .iter()
             .copied()
             .find(|(found, _, via_tun, _)| *found && *via_tun)
-            .or_else(|| target_routes.iter().copied().find(|(found, _, _, _)| *found))
+            .or_else(|| {
+                target_routes
+                    .iter()
+                    .copied()
+                    .find(|(found, _, _, _)| *found)
+            })
             .or_else(|| target_routes.first().copied());
         picked.map(|(_, has_gw, via_tun, gw_in_pfx)| (any_found, has_gw, via_tun, gw_in_pfx))
     } else {
@@ -1082,8 +1096,6 @@ fn is_private_ip(ip: IpAddr) -> bool {
                 || v4.is_link_local()
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
         }
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unique_local()
-        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unique_local(),
     }
 }

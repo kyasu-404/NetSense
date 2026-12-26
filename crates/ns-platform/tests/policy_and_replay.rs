@@ -416,7 +416,10 @@ fn proxy_bypass_matches_local_wildcards_and_ports() {
     assert!(proxy_bypass_matches("http://127.0.0.1:9000/", &local));
     assert!(proxy_bypass_matches("[::1]", &local));
     assert!(proxy_bypass_matches("http://[::1]:8080/", &local));
-    assert!(!proxy_bypass_matches("https://[2001:4860:4860::8888]/", &local));
+    assert!(!proxy_bypass_matches(
+        "https://[2001:4860:4860::8888]/",
+        &local
+    ));
     assert!(!proxy_bypass_matches("app.example.org", &local));
     assert!(!proxy_bypass_matches("https://app.example.org/", &local));
 
@@ -431,9 +434,15 @@ fn proxy_bypass_matches_local_wildcards_and_ports() {
     assert!(!proxy_bypass_matches("192.168.1.1", &subnet));
 
     let exact_port = vec!["exact.host:8443".to_owned()];
-    assert!(proxy_bypass_matches("https://exact.host:8443/x", &exact_port));
+    assert!(proxy_bypass_matches(
+        "https://exact.host:8443/x",
+        &exact_port
+    ));
     assert!(!proxy_bypass_matches("https://exact.host/x", &exact_port));
-    assert!(!proxy_bypass_matches("http://exact.host:8080/x", &exact_port));
+    assert!(!proxy_bypass_matches(
+        "http://exact.host:8080/x",
+        &exact_port
+    ));
 
     let scheme_pat = vec!["https://*.corp.local".to_owned()];
     assert!(proxy_bypass_matches("https://svc.corp.local/", &scheme_pat));

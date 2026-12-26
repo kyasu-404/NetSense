@@ -902,9 +902,9 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
                     let slot = st.read_buf.insert(InFlightReadBuf::new(to_read as usize));
                     slot.begin_read()
                 };
-                if let Err(err) = unsafe {
-                    WinHttpReadData(hrequest, ptr.cast(), to_read, std::ptr::null_mut())
-                } {
+                if let Err(err) =
+                    unsafe { WinHttpReadData(hrequest, ptr.cast(), to_read, std::ptr::null_mut()) }
+                {
                     if err.code() != ERROR_IO_PENDING.to_hresult() {
                         let mut st = ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
                         st.read_buf = None;

@@ -210,12 +210,10 @@ where
     let mut limitations = Vec::new();
     let is_cancelled_now = |res: &[CheckResult]| -> bool {
         cancel.is_cancelled()
-            || (is_replay
-                && platform.replay_cancelled()
-                && res.iter().any(|r| {
-                    r.status == CheckStatus::Cancelled
-                        || matches!(&r.os_error, Some(e) if e.kind == ns_model::OsErrorKind::Cancelled)
-                }))
+            || (is_replay && platform.replay_cancelled() && res.iter().any(|r| {
+                r.status == CheckStatus::Cancelled
+                    || matches!(&r.os_error, Some(e) if e.kind == ns_model::OsErrorKind::Cancelled)
+            }))
     };
     let ext_allowed = config.external_probes_allowed();
     if config.no_external {
@@ -387,7 +385,8 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
+        let levels =
+            compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
             reach: levels.host,
@@ -494,7 +493,8 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
+        let levels =
+            compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
             reach: levels.host,
@@ -791,7 +791,8 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
+        let levels =
+            compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
             reach: levels.host,
@@ -971,7 +972,8 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
+        let levels =
+            compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
             reach: levels.host,

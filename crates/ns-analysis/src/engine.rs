@@ -163,7 +163,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                         strength: Strength::Direct,
                         group: "adapter",
                         evidence: fe.device_states.clone(),
-                        missing_label: "состояние устройств в системе (C02)",
+                        missing_label: "состояние устройств в системе (C03)",
                     },
                 ],
                 refute: f.oper_up,
@@ -203,11 +203,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
         }
         RuleId::H03 => {
             let mut req_miss = Vec::new();
-            push_missing_if_unknown(
-                &mut req_miss,
-                f.oper_up,
-                "рабочее состояние адаптера (C01)",
-            );
+            push_missing_if_unknown(&mut req_miss, f.oper_up, "рабочее состояние адаптера (C01)");
             push_missing_if_unknown(&mut req_miss, f.dhcp_on, "режим DHCP адаптера (C01)");
             EvalInput {
                 require: f.oper_up.and(f.dhcp_on),
@@ -233,7 +229,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                         strength: Strength::Characteristic,
                         group: "events",
                         evidence: fe.events.clone(),
-                        missing_label: "события DHCP в журнале (C17)",
+                        missing_label: "события DHCP в журнале (C16)",
                     },
                 ],
                 refute: f.ip_usable.and(f.lease_valid),
@@ -246,11 +242,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
         }
         RuleId::H04 => {
             let mut req_miss = Vec::new();
-            push_missing_if_unknown(
-                &mut req_miss,
-                f.oper_up,
-                "рабочее состояние адаптера (C01)",
-            );
+            push_missing_if_unknown(&mut req_miss, f.oper_up, "рабочее состояние адаптера (C01)");
             EvalInput {
                 require: f.oper_up,
                 require_evidence: fe.adapter.clone(),
@@ -268,7 +260,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                         strength: Strength::Characteristic,
                         group: "events",
                         evidence: fe.events.clone(),
-                        missing_label: "события конфликта IP в журнале (C17)",
+                        missing_label: "события конфликта IP в журнале (C16)",
                     },
                     SignEval {
                         pred: f.gw_in_prefix.not().and(f.gw_icmp_ok.not()),
@@ -830,7 +822,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                         strength: Strength::Characteristic,
                         group: "events",
                         evidence: fe.events.clone(),
-                        missing_label: "события блокировки политикой в журнале (C17)",
+                        missing_label: "события блокировки политикой в журнале (C16)",
                     },
                 ],
                 refute: same_op_ok,
@@ -843,11 +835,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
         }
         RuleId::H16 => {
             let mut req_miss = Vec::new();
-            push_missing_if_unknown(
-                &mut req_miss,
-                f.oper_up,
-                "рабочее состояние адаптера (C01)",
-            );
+            push_missing_if_unknown(&mut req_miss, f.oper_up, "рабочее состояние адаптера (C01)");
             let weak_rssi = Tri::from_bool(f.rssi_dbm.is_some_and(|r| r <= -75));
             let high_loss = Tri::from_bool(
                 f.gw_icmp_sent >= 10
@@ -864,7 +852,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                         strength: Strength::Characteristic,
                         group: "adapter",
                         evidence: fe.counters.clone(),
-                        missing_label: "динамика счётчиков ошибок адаптера (C16)",
+                        missing_label: "динамика счётчиков ошибок адаптера (C17)",
                     },
                     SignEval {
                         pred: weak_rssi,
@@ -922,6 +910,11 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
         }
         RuleId::H18 => {
             let both_checked = f.v4_ok != Tri::Unknown && f.v6_ok != Tri::Unknown;
+            let both_checked_tri = if both_checked {
+                Tri::True
+            } else {
+                Tri::Unknown
+            };
             let one_failed = if both_checked {
                 f.v4_ok.xor(f.v6_ok)
             } else {
@@ -935,12 +928,12 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             );
             push_missing_if_unknown(
                 &mut req_miss,
-                Tri::from_bool(both_checked),
+                both_checked_tri,
                 "проверки обоих стеков IPv4 и IPv6 (C10/C11)",
             );
             let stack_ev = merge_ev(&[&fe.v4, &fe.v6]);
             EvalInput {
-                require: f.v6_global.and(Tri::from_bool(both_checked)),
+                require: f.v6_global.and(both_checked_tri),
                 require_evidence: merge_ev(&[&fe.adapter, &stack_ev]),
                 require_missing: req_miss,
                 signs: vec![SignEval {
@@ -960,11 +953,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
         }
         RuleId::H19 => {
             let mut req_miss = Vec::new();
-            push_missing_if_unknown(
-                &mut req_miss,
-                f.ncsi_internet,
-                "статус NCSI Windows (C12)",
-            );
+            push_missing_if_unknown(&mut req_miss, f.ncsi_internet, "статус NCSI Windows (C12)");
             EvalInput {
                 require: f.ncsi_internet.not(),
                 require_evidence: fe.ncsi.clone(),
@@ -1028,7 +1017,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                         strength: Strength::Characteristic,
                         group: "events",
                         evidence: fe.events.clone(),
-                        missing_label: "события ошибок драйвера в журнале (C17)",
+                        missing_label: "события ошибок драйвера в журнале (C16)",
                     },
                 ],
                 refute: Tri::False,

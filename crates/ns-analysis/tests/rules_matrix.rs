@@ -579,6 +579,27 @@ fn h18_three_cases() {
     assert_not_active(&f_no_v6, &cfg, RuleId::H18);
 }
 
+#[test]
+fn h18_v6_global_with_unchecked_stack_is_not_checked_with_missing_label() {
+    let cfg = DiagConfig::default_for(Scenario::Internet);
+    let f_partial = Facts {
+        v6_global: Tri::True,
+        v4_ok: Tri::True,
+        v6_ok: Tri::Unknown,
+        ..Default::default()
+    };
+    let rep = eval(&f_partial, &cfg);
+    let h18 = find(&rep, RuleId::H18).expect("H18 must be present");
+    assert_eq!(h18.state, HypothesisState::NotChecked);
+    assert!(
+        h18.missing
+            .iter()
+            .any(|m| m.contains("проверки обоих стеков IPv4 и IPv6 (C10/C11)")),
+        "H18.missing should cite both-stack check label: {:?}",
+        h18.missing
+    );
+}
+
 // H19
 #[test]
 fn h19_three_cases() {
@@ -970,7 +991,10 @@ fn target_route_multi_addr_tcp_and_actual_http_family_facts() {
     assert_eq!(facts.tgt_tcp, Some(TcpResultKind::Ok));
     assert_eq!(facts.tgt_tcp_ok, Tri::True);
     assert_eq!(facts.v6_ok, Tri::True);
-    assert_eq!(facts.family, None, "dual-stack target should yield family=None");
+    assert_eq!(
+        facts.family, None,
+        "dual-stack target should yield family=None"
+    );
 }
 
 #[test]
@@ -1014,12 +1038,32 @@ fn multi_address_target_tcp_failure_precedence_is_order_independent() {
     };
 
     let refused_first = vec![
-        mk_tcp("c10_target", "203.0.113.10", Family::V4, TcpResultKind::Refused),
-        mk_tcp("c10_target_1", "2001:db8::10", Family::V6, TcpResultKind::Timeout),
+        mk_tcp(
+            "c10_target",
+            "203.0.113.10",
+            Family::V4,
+            TcpResultKind::Refused,
+        ),
+        mk_tcp(
+            "c10_target_1",
+            "2001:db8::10",
+            Family::V6,
+            TcpResultKind::Timeout,
+        ),
     ];
     let timeout_first = vec![
-        mk_tcp("c10_target", "2001:db8::10", Family::V6, TcpResultKind::Timeout),
-        mk_tcp("c10_target_1", "203.0.113.10", Family::V4, TcpResultKind::Refused),
+        mk_tcp(
+            "c10_target",
+            "2001:db8::10",
+            Family::V6,
+            TcpResultKind::Timeout,
+        ),
+        mk_tcp(
+            "c10_target_1",
+            "203.0.113.10",
+            Family::V4,
+            TcpResultKind::Refused,
+        ),
     ];
 
     let (f1, _) = extract_facts(&refused_first, &cfg, false);
@@ -1159,8 +1203,129 @@ fn static_proxy_bypassed_target_http_sets_proxy_applies_false() {
         depends_on: vec![],
     };
 
-    let (f1, _) = extract_facts(&[proxy_cfg.clone(), target_http_direct.clone()], &cfg, false);
+    let (f1, _) = extract_facts(
+        &[proxy_cfg.clone(), target_http_direct.clone()],
+        &cfg,
+        false,
+    );
     let (f2, _) = extract_facts(&[target_http_direct, proxy_cfg], &cfg, false);
+    assert_eq!(f1.proxy_applies, Tri::False);
+    assert_eq!(f2.proxy_applies, Tri::False);
+}
+
+#[test]
+fn static_proxy_bypassed_target_http_sets_proxy_applies_false_even_with_control_proxy() {
+    use ns_analysis::extract_facts;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, HostName, Observation, PathInfo, Scope, TargetId,
+        Timestamp, UrlValue,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Resource);
+    cfg.target = Some(TargetSpec::parse("https://app.corp.local/").unwrap());
+
+    let proxy_cfg = CheckResult {
+        id: ResultId("c07_cfg".into()),
+        check: CheckId::C07,
+        scope: Scope::default(),
+        path: PathInfo::default(),
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 5000,
+        status: CheckStatus::Ok,
+        observation: Observation::ProxyConfig {
+            auto_detect: false,
+            pac_url: None,
+            proxy: Some(HostName("proxy.corp.local".into())),
+            proxy_port: Some(8080),
+            proxy_bypass: vec!["*.corp.local".into()],
+            winhttp_proxy: None,
+            proxy_required: false,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+    let control_http_via_proxy = CheckResult {
+        id: ResultId("c11_ctrl".into()),
+        check: CheckId::C11,
+        scope: Scope {
+            target: Some(TargetId(
+                "http://www.msftconnecttest.com/connecttest.txt".into(),
+            )),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface: Some(Luid(1)),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 10,
+        timeout_ms: 8000,
+        status: CheckStatus::Ok,
+        observation: Observation::Http {
+            url: UrlValue("http://www.msftconnecttest.com/connecttest.txt".into()),
+            is_control_http: true,
+            is_control_https: false,
+            is_user_target: false,
+            via_proxy: true,
+            status_code: Some(200),
+            control_match: Some(true),
+            redirect: false,
+            tls_error: TlsErrorKind::None,
+            proxy_connect: ProxyConnectKind::None,
+            date_skew_s: Some(0),
+            location_header: None,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+    let target_http_direct = CheckResult {
+        id: ResultId("c11_target".into()),
+        check: CheckId::C11,
+        scope: Scope {
+            target: Some(TargetId("https://app.corp.local/".into())),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface: Some(Luid(1)),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 5,
+        timeout_ms: 8000,
+        status: CheckStatus::Ok,
+        observation: Observation::Http {
+            url: UrlValue("https://app.corp.local/".into()),
+            is_control_http: false,
+            is_control_https: false,
+            is_user_target: true,
+            via_proxy: false,
+            status_code: Some(200),
+            control_match: None,
+            redirect: false,
+            tls_error: TlsErrorKind::None,
+            proxy_connect: ProxyConnectKind::None,
+            date_skew_s: Some(0),
+            location_header: None,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+
+    let (f1, _) = extract_facts(
+        &[
+            proxy_cfg.clone(),
+            control_http_via_proxy.clone(),
+            target_http_direct.clone(),
+        ],
+        &cfg,
+        false,
+    );
+    let (f2, _) = extract_facts(
+        &[target_http_direct, control_http_via_proxy, proxy_cfg],
+        &cfg,
+        false,
+    );
     assert_eq!(f1.proxy_applies, Tri::False);
     assert_eq!(f2.proxy_applies, Tri::False);
 }
@@ -1539,15 +1704,7 @@ fn hypotheses_receive_distinct_rule_specific_evidence_contradictions_and_missing
         },
     ];
 
-    let rep = analyze(
-        &results,
-        &cfg,
-        ReachLevel::None,
-        None,
-        false,
-        vec![],
-        0,
-    );
+    let rep = analyze(&results, &cfg, ReachLevel::None, None, false, vec![], 0);
 
     // Active H09: contains c08_* and a local-path ID, does NOT contain unrelated c11_ctrl_https_0.
     let h09 = find(&rep, RuleId::H09).expect("H09 must be present");
@@ -1565,7 +1722,9 @@ fn hypotheses_receive_distinct_rule_specific_evidence_contradictions_and_missing
         h09.evidence
     );
     assert!(
-        !h09.evidence.iter().any(|e| e.0.starts_with("c11_ctrl_https_")),
+        !h09.evidence
+            .iter()
+            .any(|e| e.0.starts_with("c11_ctrl_https_")),
         "H09.evidence must NOT include unrelated c11_ctrl_https_*: {:?}",
         h09.evidence
     );
@@ -1710,15 +1869,7 @@ fn h15_evidence_contains_only_denied_tcp_probe_id() {
         ),
     ];
 
-    let rep = analyze(
-        &results,
-        &cfg,
-        ReachLevel::Service,
-        None,
-        false,
-        vec![],
-        0,
-    );
+    let rep = analyze(&results, &cfg, ReachLevel::Service, None, false, vec![], 0);
     let h15 = find(&rep, RuleId::H15).expect("H15 must be present");
     assert_eq!(h15.state, HypothesisState::Active);
     assert_eq!(
@@ -1726,4 +1877,81 @@ fn h15_evidence_contains_only_denied_tcp_probe_id() {
         vec![ResultId("c10_ctrl_v6_denied".into())],
         "H15.evidence must contain only the Denied probe ID"
     );
+}
+
+#[test]
+fn missing_labels_cite_accurate_check_ids() {
+    let cfg = DiagConfig::default_for(Scenario::Internet);
+
+    let cases: &[(RuleId, Facts, &str)] = &[
+        (
+            RuleId::H01,
+            Facts {
+                selected: Tri::True,
+                admin_up: Tri::False,
+                device_error: Tri::Unknown,
+                ..Default::default()
+            },
+            "состояние устройств в системе (C03)",
+        ),
+        (
+            RuleId::H03,
+            Facts {
+                oper_up: Tri::True,
+                dhcp_on: Tri::True,
+                apipa: Tri::True,
+                dhcp_event: Tri::Unknown,
+                ..Default::default()
+            },
+            "события DHCP в журнале (C16)",
+        ),
+        (
+            RuleId::H04,
+            Facts {
+                oper_up: Tri::True,
+                ip_duplicate: Tri::True,
+                ip_conflict_event: Tri::Unknown,
+                ..Default::default()
+            },
+            "события конфликта IP в журнале (C16)",
+        ),
+        (
+            RuleId::H15,
+            Facts {
+                policy_denied: Tri::True,
+                policy_event: Tri::Unknown,
+                ..Default::default()
+            },
+            "события блокировки политикой в журнале (C16)",
+        ),
+        (
+            RuleId::H16,
+            Facts {
+                oper_up: Tri::True,
+                rssi_dbm: Some(-80),
+                errors_growing: Tri::Unknown,
+                ..Default::default()
+            },
+            "динамика счётчиков ошибок адаптера (C17)",
+        ),
+        (
+            RuleId::H20,
+            Facts {
+                service_stopped: Tri::True,
+                driver_event: Tri::Unknown,
+                ..Default::default()
+            },
+            "события ошибок драйвера в журнале (C16)",
+        ),
+    ];
+
+    for (rule_id, facts, expected) in cases {
+        let rep = eval(facts, &cfg);
+        let h = find(&rep, *rule_id).unwrap_or_else(|| panic!("{rule_id:?} must be present"));
+        assert!(
+            h.missing.iter().any(|m| m.contains(expected)),
+            "{rule_id:?}.missing should contain {expected:?}, got: {:?}",
+            h.missing
+        );
+    }
 }

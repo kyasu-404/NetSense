@@ -556,12 +556,7 @@ impl Platform for SplitTunnelPlatform {
     fn inventory(&self, _cx: &OpCtx) -> Result<Inventory, OsError> {
         Ok(eth_and_vpn_inventory())
     }
-    fn best_route(
-        &self,
-        dst: IpAddr,
-        _iface: Option<Luid>,
-        _cx: &OpCtx,
-    ) -> Result<Route, OsError> {
+    fn best_route(&self, dst: IpAddr, _iface: Option<Luid>, _cx: &OpCtx) -> Result<Route, OsError> {
         if dst == IpAddr::V4(Ipv4Addr::new(10, 50, 0, 10)) {
             Ok(Route {
                 iface: Luid(10),
@@ -927,10 +922,10 @@ impl Platform for PerUrlProxyPlatform {
         })
     }
     fn http_get(&self, req: HttpRequest, _cx: &OpCtx) -> Result<HttpOutcome, OsError> {
-        self.seen_http
-            .lock()
-            .unwrap()
-            .push((req.url.0.clone(), req.via_proxy.as_ref().map(|u| u.0.clone())));
+        self.seen_http.lock().unwrap().push((
+            req.url.0.clone(),
+            req.via_proxy.as_ref().map(|u| u.0.clone()),
+        ));
         Ok(HttpOutcome {
             status_code: Some(200),
             body: Some("Microsoft Connect Test".into()),

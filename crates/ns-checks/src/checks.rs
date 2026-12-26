@@ -575,10 +575,10 @@ fn merge_dns_outcomes(
 ) -> (Result<ns_platform::DnsOutcome, OsError>, Option<Family>) {
     let any_err_cancelled = matches!(&a_res, Err(e) if e.kind == OsErrorKind::Cancelled)
         || matches!(&aaaa_res, Err(e) if e.kind == OsErrorKind::Cancelled);
-    let (a_ok, aaaa_ok) = match (a_res, aaaa_res) {
-        (Ok(a), Ok(aaaa)) => (Some(a), Some(aaaa)),
-        (Ok(a), Err(_)) => (Some(a), None),
-        (Err(_), Ok(aaaa)) => (None, Some(aaaa)),
+    let (a_ok, aaaa_ok, other_err) = match (a_res, aaaa_res) {
+        (Ok(a), Ok(aaaa)) => (Some(a), Some(aaaa), None),
+        (Ok(a), Err(e)) => (Some(a), None, Some(e)),
+        (Err(e), Ok(aaaa)) => (None, Some(aaaa), Some(e)),
         (Err(e_a), Err(e_aaaa)) => {
             if e_a.kind == OsErrorKind::Cancelled {
                 return (Err(e_a), None);
@@ -636,9 +636,11 @@ fn merge_dns_outcomes(
     } else if let Some(o) = [a_ok.as_ref(), aaaa_ok.as_ref()]
         .into_iter()
         .flatten()
-        .find(|o| o.outcome == DnsOutcomeKind::Resolved)
+        .find(|o| o.outcome != DnsOutcomeKind::Resolved)
     {
-        (DnsOutcomeKind::Resolved, o.rcode)
+        (o.outcome, o.rcode)
+    } else if let Some(e) = other_err {
+        return (Err(e), None);
     } else {
         let first = a_ok
             .as_ref()
@@ -1006,7 +1008,9 @@ pub fn check_c11_http(
             timeout_ms: 8000,
             status: CheckStatus::Unavailable,
             observation: Observation::None,
-            os_error: Some(OsError::invalid_param("control_https_requires_https_scheme")),
+            os_error: Some(OsError::invalid_param(
+                "control_https_requires_https_scheme",
+            )),
             depends_on: vec![],
         };
     }
@@ -2041,5 +2045,36 @@ mod tests {
             Err(OsError::cancelled("dns_aaaa")),
         );
         assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Cancelled);
+    }
+
+    #[test]
+    fn merge_dns_outcomes_does_not_let_empty_nodata_mask_failure() {
+        let mk_out = |outcome: DnsOutcomeKind| DnsOutcome {
+            outcome,
+            rcode: None,
+            addrs: vec![],
+            path_iface: None,
+        };
+
+        let (res, fam) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Resolved)),
+            Ok(mk_out(DnsOutcomeKind::Timeout)),
+        );
+        assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Timeout);
+        assert_eq!(fam, None);
+
+        let (res, fam) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Resolved)),
+            Err(OsError::timeout("dns_aaaa")),
+        );
+        assert_eq!(res.unwrap_err().kind, OsErrorKind::Timeout);
+        assert_eq!(fam, None);
+
+        let (res, fam) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Resolved)),
+            Ok(mk_out(DnsOutcomeKind::Resolved)),
+        );
+        assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Resolved);
+        assert_eq!(fam, None);
     }
 }
