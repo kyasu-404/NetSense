@@ -421,15 +421,26 @@ pub fn parse_http_date_skew_s(date_header: &str, now_unix_s: i64) -> Option<i64>
 }
 
 struct InFlightReadBuf {
-    buf: Option<Box<[u8]>>,
+    // Stored as NonNull<[u8]> (not Box<[u8]>) so forming &HttpState / &mut HttpState in
+    // wait_cond or http_cb never asserts aliasing uniqueness over the heap buffer while
+    // WinHTTP concurrently writes to it.
+    buf: Option<std::ptr::NonNull<[u8]>>,
     #[cfg(test)]
     drop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
+// SAFETY: InFlightReadBuf uniquely owns the heap slice behind `buf`. It is only accessed
+// under `Mutex<HttpState>` inside `Arc<HttpCtx>`, and its allocation is only converted back
+// via `Box::from_raw` either after `READ_COMPLETE` synchronizes completion under `ctx.lock`
+// (in `take_completed`) or in `Drop` (after synchronous WinHttpReadData failure, confirmed
+// completion, or `HANDLE_CLOSING` when WinHTTP has stopped referencing the pointer).
+unsafe impl Send for InFlightReadBuf {}
+
 impl InFlightReadBuf {
     fn new(len: usize) -> Self {
+        let raw = Box::into_raw(vec![0u8; len].into_boxed_slice());
         Self {
-            buf: Some(vec![0u8; len].into_boxed_slice()),
+            buf: std::ptr::NonNull::new(raw),
             #[cfg(test)]
             drop_flag: None,
         }
@@ -437,21 +448,25 @@ impl InFlightReadBuf {
 
     #[cfg(test)]
     fn new_for_test(len: usize, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let raw = Box::into_raw(vec![0u8; len].into_boxed_slice());
         Self {
-            buf: Some(vec![0u8; len].into_boxed_slice()),
+            buf: std::ptr::NonNull::new(raw),
             drop_flag: Some(flag),
         }
     }
 
     fn begin_read(&mut self) -> *mut u8 {
         self.buf
-            .as_mut()
-            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr())
+            .map_or(std::ptr::null_mut(), |nn| nn.as_ptr().cast::<u8>())
     }
 
     fn take_completed(&mut self, bytes_read: Option<u32>) -> Option<Vec<u8>> {
         let count = bytes_read? as usize;
-        let buf = self.buf.take()?;
+        let nn = self.buf.take()?;
+        // SAFETY: `nn` came from `Box::into_raw` on a `Box<[u8]>`, `take` prevents
+        // double-free, and callers only pass `Some(_)` after `READ_COMPLETE` confirms
+        // WinHTTP is done writing to the buffer.
+        let buf = unsafe { Box::from_raw(nn.as_ptr()) };
         let take_len = count.min(buf.len());
         let mut data = Vec::from(buf);
         data.truncate(take_len);
@@ -459,9 +474,15 @@ impl InFlightReadBuf {
     }
 }
 
-#[cfg(test)]
 impl Drop for InFlightReadBuf {
     fn drop(&mut self) {
+        if let Some(nn) = self.buf.take() {
+            // SAFETY: `nn` came from `Box::into_raw` on a `Box<[u8]>`, and `Drop` only runs
+            // once the owning slot is cleared after a non-pending synchronous error or when
+            // `HANDLE_CLOSING` drops the final `Arc<HttpCtx>`.
+            unsafe { drop(Box::from_raw(nn.as_ptr())) };
+        }
+        #[cfg(test)]
         if let Some(flag) = self.drop_flag.take() {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -999,7 +1020,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(b"PIN".as_ptr(), ptr, 3);
         }
         let mut moved = slot;
-        let ptr_after = moved.buf.as_ref().expect("buf present").as_ptr();
+        let ptr_after = moved.buf.expect("buf present").as_ptr().cast::<u8>();
         assert_eq!(ptr as *const u8, ptr_after);
         assert_eq!(moved.take_completed(Some(3)).as_deref(), Some(&b"PIN"[..]));
     }
