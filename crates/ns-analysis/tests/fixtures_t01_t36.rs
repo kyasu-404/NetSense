@@ -344,6 +344,7 @@ impl RecBuilder {
                     domain_joined: false,
                     dc_found: None,
                     dc_tcp_ok: None,
+                    dc_address: None,
                 }),
             );
             // MTU small & full OK
@@ -574,6 +575,7 @@ impl RecBuilder {
             schema_version: RECORD_SCHEMA_VERSION,
             config: self.config,
             cancelled_at_start: self.cancelled_at_start,
+            cancelled: false,
             entries: self.map.into_values().collect(),
         }
     }
@@ -1663,6 +1665,7 @@ fn build_all_fixtures() -> Vec<(String, RecordingFile, ExpectedFixture)> {
                 domain_joined: true,
                 dc_found: Some(false),
                 dc_tcp_ok: None,
+                dc_address: None,
             }),
         );
         out.push((

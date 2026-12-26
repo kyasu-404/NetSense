@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ns_model::{DiagConfig, Family, Luid, OsError, OsErrorKind, SensitiveIp, UrlValue, Via};
@@ -210,6 +211,8 @@ pub struct RecordingFile {
     pub config: DiagConfig,
     #[serde(default)]
     pub cancelled_at_start: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub entries: Vec<RecordedEntry>,
 }
 
@@ -253,6 +256,7 @@ impl std::error::Error for ReplayError {}
 pub struct RecordingPlatform<P> {
     inner: P,
     config: DiagConfig,
+    cancelled: AtomicBool,
     entries: Mutex<BTreeMap<RequestKey, RecordedEntry>>,
 }
 
@@ -261,11 +265,19 @@ impl<P: Platform> RecordingPlatform<P> {
         Self {
             inner,
             config,
+            cancelled: AtomicBool::new(false),
             entries: Mutex::new(BTreeMap::new()),
         }
     }
 
+    pub fn mark_cancelled(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
     fn record(&self, key: RequestKey, duration_ms: u32, value: RecordedValue) {
+        if matches!(&value, RecordedValue::Err(e) if e.kind == OsErrorKind::Cancelled) {
+            self.mark_cancelled();
+        }
         self.entries
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -279,7 +291,7 @@ impl<P: Platform> RecordingPlatform<P> {
             );
     }
 
-    pub fn export(&self) -> RecordingFile {
+    pub fn export_with_cancelled(&self, cancelled: bool) -> RecordingFile {
         let entries = self
             .entries
             .lock()
@@ -291,8 +303,13 @@ impl<P: Platform> RecordingPlatform<P> {
             schema_version: RECORD_SCHEMA_VERSION,
             config: self.config.clone(),
             cancelled_at_start: false,
+            cancelled: cancelled || self.cancelled.load(Ordering::Relaxed),
             entries,
         }
+    }
+
+    pub fn export(&self) -> RecordingFile {
+        self.export_with_cancelled(false)
     }
 }
 
@@ -427,6 +444,7 @@ impl<P: Platform> Platform for RecordingPlatform<P> {
 pub struct ReplayPlatform {
     config: DiagConfig,
     cancelled_at_start: bool,
+    cancelled: bool,
     map: BTreeMap<RequestKey, RecordedEntry>,
     missing_keys: Mutex<Vec<RequestKey>>,
 }
@@ -443,6 +461,7 @@ impl ReplayPlatform {
         Ok(Self {
             config: file.config,
             cancelled_at_start: file.cancelled_at_start,
+            cancelled: file.cancelled,
             map,
             missing_keys: Mutex::new(Vec::new()),
         })
@@ -472,6 +491,9 @@ impl ReplayPlatform {
             Ok(entry.value.clone())
         } else {
             let op = format!("{}:{}", key.op, key.params);
+            if self.cancelled {
+                return Err(OsError::cancelled(op));
+            }
             self.missing_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -577,6 +599,10 @@ impl Platform for ReplayPlatform {
 
     fn is_replay(&self) -> bool {
         true
+    }
+
+    fn replay_cancelled(&self) -> bool {
+        self.cancelled || self.cancelled_at_start
     }
 }
 

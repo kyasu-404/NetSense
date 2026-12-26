@@ -254,6 +254,8 @@ pub enum SystemData {
         domain_joined: bool,
         dc_found: Option<bool>,
         dc_tcp_ok: Option<bool>,
+        #[serde(default)]
+        dc_address: Option<HostName>,
     },
     NcsiProbeOverride {
         url: Option<UrlValue>,
@@ -282,4 +284,200 @@ pub fn url_host(url: &str) -> Option<String> {
     } else {
         Some(authority.to_owned())
     }
+}
+
+pub fn proxy_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if hostport.is_empty() {
+        return None;
+    }
+    if let Some(b) = hostport.strip_prefix('[') {
+        let end = b.find(']')?;
+        let inner = &b[..end];
+        if inner.is_empty() {
+            return None;
+        }
+        let after = &b[end + 1..];
+        if let Some(port_str) = after.strip_prefix(':') {
+            if !port_str.is_empty() && port_str.parse::<u16>().is_err() {
+                return None;
+            }
+        } else if !after.is_empty() {
+            return None;
+        }
+        Some(inner.to_owned())
+    } else if hostport.parse::<IpAddr>().is_ok() {
+        Some(hostport.to_owned())
+    } else if let Some(idx) = hostport.rfind(':') {
+        let h = &hostport[..idx];
+        let port_str = &hostport[idx + 1..];
+        if h.is_empty()
+            || h.contains(':')
+            || (!port_str.is_empty() && port_str.parse::<u16>().is_err())
+        {
+            return None;
+        }
+        Some(h.to_owned())
+    } else {
+        Some(hostport.to_owned())
+    }
+}
+
+fn parse_endpoint_parts(
+    raw: &str,
+    default_scheme_ports: bool,
+) -> Option<(Option<String>, String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = if let Some(pos) = trimmed.find("://") {
+        let s = trimmed[..pos].to_ascii_lowercase();
+        (Some(s), &trimmed[pos + 3..])
+    } else {
+        (None, trimmed)
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if hostport.is_empty() {
+        return None;
+    }
+    let (host, explicit_port) = if let Some(b) = hostport.strip_prefix('[') {
+        let end = b.find(']')?;
+        let inner = b[..end].to_ascii_lowercase();
+        if inner.is_empty() {
+            return None;
+        }
+        let after = &b[end + 1..];
+        let port = if let Some(p) = after.strip_prefix(':') {
+            if p.is_empty() {
+                None
+            } else {
+                Some(p.parse::<u16>().ok()?)
+            }
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        (inner, port)
+    } else if hostport.parse::<IpAddr>().is_ok() {
+        (hostport.to_ascii_lowercase(), None)
+    } else if let Some(idx) = hostport.rfind(':') {
+        let h = &hostport[..idx];
+        let p = &hostport[idx + 1..];
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let port = if p.is_empty() {
+            None
+        } else {
+            Some(p.parse::<u16>().ok()?)
+        };
+        (h.to_ascii_lowercase(), port)
+    } else {
+        (hostport.to_ascii_lowercase(), None)
+    };
+    let port = explicit_port.or(if default_scheme_ports {
+        match scheme.as_deref() {
+            Some("http") => Some(80),
+            Some("https") => Some(443),
+            _ => None,
+        }
+    } else {
+        None
+    });
+    Some((scheme, host, port))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn proxy_bypass_matches(url: &str, bypass_list: &[String]) -> bool {
+    let Some((url_scheme, raw_host, url_port)) = parse_endpoint_parts(url, true) else {
+        return false;
+    };
+    let url_host = raw_host.trim_end_matches('.');
+    for entry in bypass_list {
+        let pat = entry.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if pat.eq_ignore_ascii_case("<local>") {
+            if !url_host.contains('.')
+                || url_host == "localhost"
+                || url_host == "127.0.0.1"
+                || url_host == "::1"
+            {
+                return true;
+            }
+            continue;
+        }
+        let Some((pat_scheme, raw_pat_host, pat_port)) = parse_endpoint_parts(pat, false) else {
+            continue;
+        };
+        if let Some(ps) = pat_scheme.as_deref()
+            && url_scheme.as_deref() != Some(ps)
+        {
+            continue;
+        }
+        if let Some(pp) = pat_port
+            && url_port != Some(pp)
+        {
+            continue;
+        }
+        let pat_host = raw_pat_host.trim_end_matches('.');
+        if wildcard_match(pat_host, url_host)
+            || pat_host
+                .strip_prefix("*.")
+                .is_some_and(|rest| wildcard_match(rest, url_host))
+        {
+            return true;
+        }
+    }
+    false
 }

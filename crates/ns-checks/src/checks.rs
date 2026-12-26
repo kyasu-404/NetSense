@@ -1515,13 +1515,130 @@ pub fn check_c19_trace(
     trace_route_hops(id, target, iface, platform, cx).0
 }
 
-pub fn check_c20_domain_controller(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
-    match platform.system_info(SystemQuery::DomainController, cx) {
+pub fn complete_c20_domain_controller(
+    id: String,
+    discovery: Result<SystemData, OsError>,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    match discovery {
         Ok(SystemData::DomainController {
             domain_joined,
             dc_found,
-            dc_tcp_ok,
+            mut dc_tcp_ok,
+            dc_address,
         }) => {
+            let mut terminal_err: Option<OsError> = None;
+            if domain_joined
+                && dc_found == Some(true)
+                && dc_tcp_ok.is_none()
+                && let Some(addr) = dc_address
+            {
+                let mut addrs: Vec<IpAddr> = Vec::new();
+                if let Ok(ip) = addr.0.parse::<IpAddr>() {
+                    addrs.push(ip);
+                } else {
+                    for rtype in [DnsRecordType::A, DnsRecordType::Aaaa] {
+                        if !addrs.is_empty() {
+                            break;
+                        }
+                        if cx.is_cancelled() {
+                            terminal_err = Some(OsError::cancelled("c20_dns"));
+                            break;
+                        }
+                        let req = DnsRequest {
+                            name: addr.clone(),
+                            record_type: rtype,
+                            server: None,
+                            iface_index: None,
+                            bypass_cache: true,
+                            timeout_ms: 3000,
+                            attempt: 0,
+                        };
+                        match platform.dns_query(req, cx) {
+                            Ok(out) => {
+                                addrs.extend(out.addrs.into_iter().map(|s| s.0));
+                            }
+                            Err(e) => {
+                                if matches!(
+                                    e.kind,
+                                    OsErrorKind::PolicyBlocked | OsErrorKind::Cancelled
+                                ) {
+                                    terminal_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if terminal_err.is_none() {
+                    if addrs.is_empty() {
+                        dc_tcp_ok = Some(false);
+                    } else {
+                        let mut tcp_ok = false;
+                        'probe: for ip in addrs {
+                            for port in [389u16, 88u16, 445u16] {
+                                if cx.is_cancelled() {
+                                    terminal_err = Some(OsError::cancelled("c20_tcp"));
+                                    break 'probe;
+                                }
+                                let req = TcpRequest {
+                                    target: SensitiveIp(ip),
+                                    port,
+                                    source_iface: None,
+                                    timeout_ms: 3000,
+                                    attempt: 0,
+                                };
+                                match platform.tcp_connect(req, cx) {
+                                    Ok(out) if out.outcome == TcpResultKind::Ok => {
+                                        tcp_ok = true;
+                                        break 'probe;
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        if e.kind == OsErrorKind::Cancelled {
+                                            terminal_err = Some(e);
+                                            break 'probe;
+                                        }
+                                        if e.kind == OsErrorKind::PolicyBlocked {
+                                            terminal_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if tcp_ok {
+                            terminal_err = None;
+                            dc_tcp_ok = Some(true);
+                        } else if terminal_err.is_none() {
+                            dc_tcp_ok = Some(false);
+                        }
+                    }
+                }
+            }
+
+            if let Some(err) = terminal_err {
+                return CheckResult {
+                    id: ResultId(id),
+                    check: CheckId::C20,
+                    scope: Scope::default(),
+                    path: PathInfo::default(),
+                    started: Timestamp(0),
+                    duration_ms: 0,
+                    timeout_ms: 8000,
+                    status: status_from_err(&err),
+                    observation: Observation::DomainController {
+                        domain_joined,
+                        dc_found,
+                        dc_tcp_ok,
+                    },
+                    os_error: Some(err),
+                    depends_on: vec![],
+                };
+            }
+
             let status = if !domain_joined {
                 CheckStatus::NotApplicable
             } else if dc_found == Some(true) && dc_tcp_ok == Some(true) {
@@ -1574,6 +1691,11 @@ pub fn check_c20_domain_controller(id: String, platform: &dyn Platform, cx: &OpC
             depends_on: vec![],
         },
     }
+}
+
+pub fn check_c20_domain_controller(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
+    let discovery = platform.system_info(SystemQuery::DomainController, cx);
+    complete_c20_domain_controller(id, discovery, platform, cx)
 }
 
 pub fn default_control_ipv4() -> IpAddr {

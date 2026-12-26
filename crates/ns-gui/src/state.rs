@@ -457,7 +457,7 @@ impl NetSenseApp {
                     ctx_prog.request_repaint();
                 },
             );
-            let recording = rec_plat.export();
+            let recording = rec_plat.export_with_cancelled(run.cancelled);
             let diagnosis = analyze(
                 &run.results,
                 &cfg,

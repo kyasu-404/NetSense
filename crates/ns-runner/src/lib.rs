@@ -10,8 +10,8 @@ use ns_checks::{
     check_c05_neighbor, check_c06_icmp, check_c07_pac_resolve, check_c07_proxy_config,
     check_c08_dns_system, check_c09_dns_direct, check_c10_tcp, check_c11_http, check_c12_ncsi,
     check_c13_clock_skew, check_c16_events, check_c17_counters_delta, check_c18_path_mtu,
-    check_c19_trace, compute_reach_level, default_control_ipv4, default_control_ipv6,
-    filter_real_adapters,
+    check_c19_trace, complete_c20_domain_controller, compute_reach_level, default_control_ipv4,
+    default_control_ipv6, filter_real_adapters,
 };
 use ns_model::{
     CheckId, CheckResult, CheckStatus, DiagConfig, DnsOutcomeKind, HostName, Luid, MsgKey,
@@ -204,8 +204,17 @@ where
         .pool
         .unwrap_or_else(|| Arc::new(NonCancellablePool::new()));
 
-    let mut results = Vec::new();
+    let mut results: Vec<CheckResult> = Vec::new();
     let mut limitations = Vec::new();
+    let is_cancelled_now = |res: &[CheckResult]| -> bool {
+        cancel.is_cancelled()
+            || (is_replay
+                && platform.replay_cancelled()
+                && res.iter().any(|r| {
+                    r.status == CheckStatus::Cancelled
+                        || matches!(&r.os_error, Some(e) if e.kind == ns_model::OsErrorKind::Cancelled)
+                }))
+    };
     let ext_allowed = config.external_probes_allowed();
     if config.no_external {
         limitations.push(MsgKey::LimitationNoExternal);
@@ -255,7 +264,7 @@ where
                 results,
                 reach: ReachLevel::None,
                 limitations,
-                cancelled: cancel.is_cancelled(),
+                cancelled: cancel.is_cancelled() || platform.replay_cancelled(),
                 policy_violations: policy.blocked_calls().len() as u32,
             };
         }
@@ -374,7 +383,7 @@ where
         results_so_far: results.len(),
     });
 
-    if cancel.is_cancelled() {
+    if is_cancelled_now(&results) {
         let reach = compute_reach_level(&results, config.target.as_ref());
         return RunOutput {
             results,
@@ -464,7 +473,7 @@ where
         results_so_far: results.len(),
     });
 
-    if cancel.is_cancelled() {
+    if is_cancelled_now(&results) {
         let reach = compute_reach_level(&results, config.target.as_ref());
         return RunOutput {
             results,
@@ -624,7 +633,7 @@ where
         results_so_far: results.len(),
     });
 
-    if cancel.is_cancelled() {
+    if is_cancelled_now(&results) {
         let reach = compute_reach_level(&results, config.target.as_ref());
         return RunOutput {
             results,
@@ -759,7 +768,7 @@ where
         results_so_far: results.len(),
     });
 
-    if cancel.is_cancelled() {
+    if is_cancelled_now(&results) {
         let reach = compute_reach_level(&results, config.target.as_ref());
         return RunOutput {
             results,
@@ -843,14 +852,14 @@ where
     let _ = any_gw_icmp_silent;
 
     // --- Расширенный режим (IPv6-сравнение и C14–C20, общий лимит 120 с) ---
-    if config.mode == RunMode::Extended && !cancel.is_cancelled() {
+    if config.mode == RunMode::Extended && !is_cancelled_now(&results) {
         let has_global_v6 = inv.adapters.iter().any(|a| {
             !a.is_ndis_filter && a.oper_up && a.addresses.iter().any(|e| is_global_v6(e.addr.0))
         });
-        if has_global_v6 && ext_allowed && !cancel.is_cancelled() {
+        if has_global_v6 && ext_allowed && !is_cancelled_now(&results) {
             let v6_cx = phase_ctx(5_000, total_deadline, &cancel);
             for (i, ip6) in config.ipv6_targets.iter().enumerate() {
-                if cancel.is_cancelled() {
+                if is_cancelled_now(&results) {
                     break;
                 }
                 let id = format!("c10_v6_{i}");
@@ -870,7 +879,7 @@ where
                 });
                 results.push(r);
             }
-            if !cancel.is_cancelled() {
+            if !is_cancelled_now(&results) {
                 let v6_http_cx = phase_ctx(8_000, total_deadline, &cancel);
                 let r6 = run_guarded("c11_ctrl_v6".into(), CheckId::C11, || {
                     check_c11_http(
@@ -891,7 +900,7 @@ where
 
         // C14 Wi-Fi (неотменяемый wlanapi -> через pool)
         for a in &p1_adapters {
-            if cancel.is_cancelled() {
+            if is_cancelled_now(&results) {
                 break;
             }
             let c14_cx = phase_ctx(3_000, total_deadline, &cancel);
@@ -1016,7 +1025,7 @@ where
         }
 
         // C17 Счётчики ошибок (параллельно по адаптерам, чтобы не ждать 3 с * N последовательно)
-        if !cancel.is_cancelled() && !p1_adapters.is_empty() {
+        if !is_cancelled_now(&results) && !p1_adapters.is_empty() {
             let c17_cx = phase_ctx(4_000, total_deadline, &cancel);
             let c17_tasks: Vec<_> = p1_adapters.iter().map(|a| a.luid).collect();
             let c17_results = run_parallel_bounded(c17_tasks, 8, is_replay, |luid| {
@@ -1029,7 +1038,7 @@ where
         }
 
         // C15 Службы (неотменяемый SCM -> через pool)
-        if !cancel.is_cancelled() {
+        if !is_cancelled_now(&results) {
             let c15_cx = phase_ctx(2_000, total_deadline, &cancel);
             let policy_c = Arc::clone(&policy);
             let r = run_guarded("c15".into(), CheckId::C15, || {
@@ -1090,7 +1099,7 @@ where
         }
 
         // C16 События (EvtNext имеет собственный тайм-аут)
-        if !cancel.is_cancelled() {
+        if !is_cancelled_now(&results) {
             let c16_cx = phase_ctx(5_000, total_deadline, &cancel);
             let r = run_guarded("c16".into(), CheckId::C16, || {
                 check_c16_events("c16".into(), platform, &c16_cx)
@@ -1107,7 +1116,7 @@ where
             }
         });
         let iface_mtu = p1_adapters.first().map(|a| a.mtu).unwrap_or(1500);
-        if (ext_allowed || target_resolved_ip.is_some()) && !cancel.is_cancelled() {
+        if (ext_allowed || target_resolved_ip.is_some()) && !is_cancelled_now(&results) {
             let c18_cx = phase_ctx(15_000, total_deadline, &cancel);
             let r18 = run_guarded("c18".into(), CheckId::C18, || {
                 check_c18_path_mtu(
@@ -1121,7 +1130,7 @@ where
             });
             results.push(r18);
         }
-        if (ext_allowed || target_resolved_ip.is_some()) && !cancel.is_cancelled() {
+        if (ext_allowed || target_resolved_ip.is_some()) && !is_cancelled_now(&results) {
             let c19_cx = phase_ctx(25_000, total_deadline, &cancel);
             let r19 = run_guarded("c19".into(), CheckId::C19, || {
                 check_c19_trace(
@@ -1135,76 +1144,16 @@ where
             results.push(r19);
         }
 
-        // C20 Контроллер домена (неотменяемый DsGetDcNameW -> через pool)
-        if !cancel.is_cancelled() {
+        // C20 Контроллер домена (неотменяемый DsGetDcNameW -> через pool; активные DNS/TCP зонды -> через platform/policy)
+        if !is_cancelled_now(&results) {
             let c20_cx = phase_ctx(8_000, total_deadline, &cancel);
             let policy_c = Arc::clone(&policy);
             let r = run_guarded("c20".into(), CheckId::C20, || {
                 let c20_inner = c20_cx.clone();
-                match run_in_pool(&pool, is_replay, "c20_dc", &c20_cx, move || {
+                let discovery = run_in_pool(&pool, is_replay, "c20_dc", &c20_cx, move || {
                     policy_c.system_info(SystemQuery::DomainController, &c20_inner)
-                }) {
-                    Ok(SystemData::DomainController {
-                        domain_joined,
-                        dc_found,
-                        dc_tcp_ok,
-                    }) => {
-                        let status = if !domain_joined {
-                            CheckStatus::NotApplicable
-                        } else if dc_found == Some(true) && dc_tcp_ok == Some(true) {
-                            CheckStatus::Ok
-                        } else {
-                            CheckStatus::Failed
-                        };
-                        CheckResult {
-                            id: ResultId("c20".into()),
-                            check: CheckId::C20,
-                            scope: Scope::default(),
-                            path: PathInfo::default(),
-                            started: Timestamp(0),
-                            duration_ms: 0,
-                            timeout_ms: 8000,
-                            status,
-                            observation: Observation::DomainController {
-                                domain_joined,
-                                dc_found,
-                                dc_tcp_ok,
-                            },
-                            os_error: None,
-                            depends_on: vec![],
-                        }
-                    }
-                    Ok(_) => CheckResult {
-                        id: ResultId("c20".into()),
-                        check: CheckId::C20,
-                        scope: Scope::default(),
-                        path: PathInfo::default(),
-                        started: Timestamp(0),
-                        duration_ms: 0,
-                        timeout_ms: 8000,
-                        status: CheckStatus::Unavailable,
-                        observation: Observation::None,
-                        os_error: Some(OsError::unavailable("domain_controller")),
-                        depends_on: vec![],
-                    },
-                    Err(e) => CheckResult {
-                        id: ResultId("c20".into()),
-                        check: CheckId::C20,
-                        scope: Scope::default(),
-                        path: PathInfo::default(),
-                        started: Timestamp(0),
-                        duration_ms: 0,
-                        timeout_ms: 8000,
-                        status: if e.kind == ns_model::OsErrorKind::Cancelled {
-                            CheckStatus::Cancelled
-                        } else {
-                            CheckStatus::Unavailable
-                        },
-                        observation: Observation::None,
-                        os_error: Some(e),
-                        depends_on: vec![],
-                    },
-                }
+                });
+                complete_c20_domain_controller("c20".into(), discovery, platform, &c20_cx)
             });
             results.push(r);
         }
@@ -1222,7 +1171,7 @@ where
         results,
         reach,
         limitations,
-        cancelled: cancel.is_cancelled(),
+        cancelled: cancel.is_cancelled() || platform.replay_cancelled(),
         policy_violations: policy.blocked_calls().len() as u32,
     }
 }

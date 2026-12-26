@@ -1,16 +1,12 @@
-use std::net::IpAddr;
-
-use ns_model::{HostName, OsError, SensitiveIp, TcpResultKind};
-use ns_platform::{DnsRecordType, DnsRequest, OpCtx, SystemData, TcpRequest};
+use ns_model::{HostName, OsError};
+use ns_platform::{OpCtx, SystemData};
 use windows::Win32::NetworkManagement::NetManagement::{
     NETSETUP_JOIN_STATUS, NetApiBufferFree, NetGetJoinInformation, NetSetupDomainName,
 };
 use windows::Win32::Networking::ActiveDirectory::{DOMAIN_CONTROLLER_INFOW, DsGetDcNameW};
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::dns::dns_query;
 use crate::helpers::wide_ptr_to_string;
-use crate::tcp::tcp_connect;
 
 const DS_IP_REQUIRED: u32 = 0x0000_0200;
 const DS_RETURN_DNS_NAME: u32 = 0x4000_0000;
@@ -41,6 +37,7 @@ pub fn collect_domain_controller(cx: &OpCtx) -> Result<SystemData, OsError> {
             domain_joined: false,
             dc_found: None,
             dc_tcp_ok: None,
+            dc_address: None,
         });
     }
 
@@ -60,6 +57,7 @@ pub fn collect_domain_controller(cx: &OpCtx) -> Result<SystemData, OsError> {
             domain_joined: true,
             dc_found: Some(false),
             dc_tcp_ok: Some(false),
+            dc_address: None,
         });
     }
 
@@ -77,58 +75,23 @@ pub fn collect_domain_controller(cx: &OpCtx) -> Result<SystemData, OsError> {
             domain_joined: true,
             dc_found: Some(false),
             dc_tcp_ok: Some(false),
+            dc_address: None,
         });
     };
     let clean = raw_addr.trim_start_matches('\\').trim().to_owned();
-
-    let dc_ip = if let Ok(ip) = clean.parse::<IpAddr>() {
-        Some(ip)
-    } else {
-        let req = DnsRequest {
-            name: HostName(clean),
-            record_type: DnsRecordType::A,
-            server: None,
-            iface_index: None,
-            bypass_cache: true,
-            timeout_ms: 3000,
-            attempt: 0,
-        };
-        dns_query(req, cx)
-            .ok()
-            .and_then(|o| o.addrs.into_iter().next().map(|ip| ip.0))
-    };
-
-    let Some(ip) = dc_ip else {
+    if clean.is_empty() {
         return Ok(SystemData::DomainController {
             domain_joined: true,
-            dc_found: Some(true),
+            dc_found: Some(false),
             dc_tcp_ok: Some(false),
+            dc_address: None,
         });
-    };
-
-    let mut tcp_ok = false;
-    for port in [389u16, 88u16, 445u16] {
-        if cx.is_cancelled() {
-            break;
-        }
-        let req = TcpRequest {
-            target: SensitiveIp(ip),
-            port,
-            source_iface: None,
-            timeout_ms: 3000,
-            attempt: 0,
-        };
-        if let Ok(out) = tcp_connect(req, cx)
-            && out.outcome == TcpResultKind::Ok
-        {
-            tcp_ok = true;
-            break;
-        }
     }
 
     Ok(SystemData::DomainController {
         domain_joined: true,
         dc_found: Some(true),
-        dc_tcp_ok: Some(tcp_ok),
+        dc_tcp_ok: None,
+        dc_address: Some(HostName(clean)),
     })
 }

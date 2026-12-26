@@ -1,10 +1,11 @@
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ns_checks::{check_c18_path_mtu, trace_route_hops};
 use ns_model::{
-    AdapterKind, DadState, DiagConfig, IfIndex, Luid, MsgKey, Observation, OsError, RunMode,
-    Scenario, SensitiveIp, UrlValue,
+    AdapterKind, CheckId, CheckStatus, DadState, DiagConfig, HostName, IfIndex, Luid, MsgKey,
+    Observation, OsError, OsErrorKind, RunMode, Scenario, SensitiveIp, TcpResultKind, UrlValue,
 };
 use ns_platform::{
     AdapterRecord, AddressEntry, CancellationToken, DnsOutcome, DnsRequest, HttpOutcome,
@@ -155,6 +156,7 @@ impl Platform for M6MockPlatform {
                 domain_joined: false,
                 dc_found: None,
                 dc_tcp_ok: None,
+                dc_address: None,
             }),
             SystemQuery::DeviceStates => Ok(SystemData::DeviceStates {
                 disabled_count: 0,
@@ -237,5 +239,145 @@ fn c14_location_denied_adds_limitation_in_extended_mode() {
             .contains(&MsgKey::LimitationWifiLocationDenied),
         "expected LimitationWifiLocationDenied in {:?}",
         out.limitations
+    );
+}
+
+struct C20MockPlatform {
+    dc_address: HostName,
+    dns_called: AtomicBool,
+    tcp_389_ok: bool,
+}
+
+impl Platform for C20MockPlatform {
+    fn inventory(&self, cx: &OpCtx) -> Result<Inventory, OsError> {
+        M6MockPlatform {
+            mtu_ceiling_total: 1500,
+        }
+        .inventory(cx)
+    }
+    fn best_route(
+        &self,
+        _dst: IpAddr,
+        _iface: Option<Luid>,
+        _cx: &OpCtx,
+    ) -> Result<Route, OsError> {
+        Err(OsError::unavailable("mock"))
+    }
+    fn proxy_config(&self, _cx: &OpCtx) -> Result<ProxyConfig, OsError> {
+        Ok(ProxyConfig::default())
+    }
+    fn proxy_for_url(&self, _url: &UrlValue, _cx: &OpCtx) -> Result<ProxyChoice, OsError> {
+        Ok(ProxyChoice::default())
+    }
+    fn icmp_echo(&self, _req: IcmpRequest, _cx: &OpCtx) -> Result<IcmpReply, OsError> {
+        Err(OsError::unavailable("mock"))
+    }
+    fn tcp_connect(&self, req: TcpRequest, _cx: &OpCtx) -> Result<TcpOutcome, OsError> {
+        if self.tcp_389_ok
+            && req.target.0 == IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))
+            && req.port == 389
+        {
+            Ok(TcpOutcome {
+                outcome: TcpResultKind::Ok,
+                rtt_ms: Some(2),
+                path_iface: Some(Luid(1)),
+                local_ip: None,
+            })
+        } else {
+            Err(OsError::unavailable("mock"))
+        }
+    }
+    fn dns_query(&self, _req: DnsRequest, _cx: &OpCtx) -> Result<DnsOutcome, OsError> {
+        self.dns_called.store(true, Ordering::Relaxed);
+        Err(OsError::unavailable("should not bypass policy"))
+    }
+    fn http_get(&self, _req: HttpRequest, _cx: &OpCtx) -> Result<HttpOutcome, OsError> {
+        Err(OsError::unavailable("mock"))
+    }
+    fn system_info(&self, what: SystemQuery, cx: &OpCtx) -> Result<SystemData, OsError> {
+        match what {
+            SystemQuery::DomainController => Ok(SystemData::DomainController {
+                domain_joined: true,
+                dc_found: Some(true),
+                dc_tcp_ok: None,
+                dc_address: Some(self.dc_address.clone()),
+            }),
+            other => M6MockPlatform {
+                mtu_ceiling_total: 1500,
+            }
+            .system_info(other, cx),
+        }
+    }
+}
+
+#[test]
+fn c20_external_dc_probes_are_blocked_by_egress_policy_in_no_external_mode() {
+    let plat = Arc::new(C20MockPlatform {
+        dc_address: HostName("dc.external.example".into()),
+        dns_called: AtomicBool::new(false),
+        tcp_389_ok: false,
+    });
+    let mut cfg = DiagConfig::default_for(Scenario::Internet);
+    cfg.mode = RunMode::Extended;
+    cfg.no_external = true;
+
+    let out = run_diagnostics(
+        Arc::clone(&plat),
+        &cfg,
+        CancellationToken::new(),
+        RunnerOptions::default(),
+        |_| {},
+    );
+    assert!(
+        out.policy_violations > 0,
+        "expected policy_violations > 0 when DC is external in no_external mode"
+    );
+    assert!(
+        !plat.dns_called.load(Ordering::Relaxed),
+        "C20 DNS probe must not bypass EgressPolicy"
+    );
+    let c20 = out
+        .results
+        .iter()
+        .find(|r| r.check == CheckId::C20)
+        .expect("C20 result missing");
+    assert_eq!(c20.status, CheckStatus::Unavailable);
+    assert_eq!(
+        c20.os_error.as_ref().map(|e| e.kind),
+        Some(OsErrorKind::PolicyBlocked)
+    );
+}
+
+#[test]
+fn c20_local_dc_probes_succeed_through_platform_and_record() {
+    let plat = Arc::new(C20MockPlatform {
+        dc_address: HostName("192.168.1.50".into()),
+        dns_called: AtomicBool::new(false),
+        tcp_389_ok: true,
+    });
+    let mut cfg = DiagConfig::default_for(Scenario::Internet);
+    cfg.mode = RunMode::Extended;
+    cfg.no_external = true;
+
+    let out = run_diagnostics(
+        plat,
+        &cfg,
+        CancellationToken::new(),
+        RunnerOptions::default(),
+        |_| {},
+    );
+    let c20 = out
+        .results
+        .iter()
+        .find(|r| r.check == CheckId::C20)
+        .expect("C20 result missing");
+    assert_eq!(c20.status, CheckStatus::Ok);
+    assert_eq!(
+        c20.observation,
+        Observation::DomainController {
+            domain_joined: true,
+            dc_found: Some(true),
+            dc_tcp_ok: Some(true),
+        }
     );
 }

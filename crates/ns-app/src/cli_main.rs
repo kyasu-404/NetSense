@@ -460,7 +460,7 @@ fn cmd_diag(
             RunnerOptions::default(),
             |_| {},
         );
-        let exported = rec_plat.export();
+        let exported = rec_plat.export_with_cancelled(r.cancelled);
         (r, Some(exported))
     } else {
         let r = run_diagnostics(

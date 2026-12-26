@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use ns_model::{
     AdapterKind, DadState, DiagConfig, DnsOutcomeKind, HostName, IfIndex, Luid, OsError,
-    OsErrorKind, Scenario, SensitiveIp, TcpResultKind, UrlValue,
+    OsErrorKind, ProxyConnectKind, Scenario, SensitiveIp, TcpResultKind, TlsErrorKind, UrlValue,
 };
 use ns_platform::{
     AdapterRecord, AddressEntry, CancellationToken, DnsOutcome, DnsRecordType, DnsRequest,
     EgressPolicy, HttpOutcome, HttpRequest, IcmpReply, IcmpRequest, Inventory, OpCtx, Platform,
-    ProxyChoice, ProxyConfig, RECORD_SCHEMA_VERSION, RecordingFile, ReplayError, ReplayPlatform,
-    Route, SystemData, SystemQuery, TcpOutcome, TcpRequest,
+    ProxyChoice, ProxyConfig, RECORD_SCHEMA_VERSION, RecordedEntry, RecordedValue, RecordingFile,
+    ReplayError, ReplayPlatform, RequestKey, Route, SystemData, SystemQuery, TcpOutcome,
+    TcpRequest, proxy_bypass_matches,
 };
 
 struct PanicIfCalledPlatform;
@@ -248,6 +249,7 @@ fn replay_rejects_unknown_schema_and_reports_missing_keys() {
         schema_version: RECORD_SCHEMA_VERSION + 1,
         config: DiagConfig::default_for(Scenario::Internet),
         cancelled_at_start: false,
+        cancelled: false,
         entries: vec![],
     };
     let json = bad.to_json_pretty().unwrap();
@@ -260,6 +262,7 @@ fn replay_rejects_unknown_schema_and_reports_missing_keys() {
         schema_version: RECORD_SCHEMA_VERSION,
         config: DiagConfig::default_for(Scenario::Internet),
         cancelled_at_start: false,
+        cancelled: false,
         entries: vec![],
     };
     let replay = ReplayPlatform::from_recording(empty).unwrap();
@@ -267,4 +270,212 @@ fn replay_rejects_unknown_schema_and_reports_missing_keys() {
     let res = replay.inventory(&cx);
     assert_eq!(res.unwrap_err().kind, OsErrorKind::MissingInReplay);
     assert_eq!(replay.missing_keys().len(), 1);
+}
+
+struct AllowHttpPlatform;
+
+impl Platform for AllowHttpPlatform {
+    fn inventory(&self, cx: &OpCtx) -> Result<Inventory, OsError> {
+        PanicIfCalledPlatform.inventory(cx)
+    }
+    fn best_route(
+        &self,
+        _dst: IpAddr,
+        _iface: Option<Luid>,
+        _cx: &OpCtx,
+    ) -> Result<Route, OsError> {
+        panic!("should not be called")
+    }
+    fn proxy_config(&self, _cx: &OpCtx) -> Result<ProxyConfig, OsError> {
+        Ok(ProxyConfig::default())
+    }
+    fn proxy_for_url(&self, _url: &UrlValue, _cx: &OpCtx) -> Result<ProxyChoice, OsError> {
+        panic!("PAC should not be called")
+    }
+    fn icmp_echo(&self, _req: IcmpRequest, _cx: &OpCtx) -> Result<IcmpReply, OsError> {
+        panic!("unused")
+    }
+    fn tcp_connect(&self, _req: TcpRequest, _cx: &OpCtx) -> Result<TcpOutcome, OsError> {
+        panic!("unused")
+    }
+    fn dns_query(&self, _req: DnsRequest, _cx: &OpCtx) -> Result<DnsOutcome, OsError> {
+        panic!("unused")
+    }
+    fn http_get(&self, _req: HttpRequest, _cx: &OpCtx) -> Result<HttpOutcome, OsError> {
+        Ok(HttpOutcome {
+            status_code: Some(200),
+            body: Some("ok".into()),
+            redirect: false,
+            location_header: None,
+            date_skew_s: None,
+            tls_error: TlsErrorKind::None,
+            proxy_connect: ProxyConnectKind::Ok,
+            path_iface: Some(Luid(1)),
+            local_ip: None,
+            remote_ip: None,
+        })
+    }
+    fn system_info(&self, _what: SystemQuery, _cx: &OpCtx) -> Result<SystemData, OsError> {
+        panic!("unused")
+    }
+}
+
+#[test]
+fn egress_policy_blocks_http_via_external_proxy_in_no_external_mode() {
+    let cx = OpCtx::with_timeout(Duration::from_secs(1), CancellationToken::new());
+
+    let blocking = EgressPolicy::new(
+        PanicIfCalledPlatform,
+        true,
+        vec!["app.example.org".into()],
+        vec![],
+    );
+    let _ = blocking.inventory(&cx).unwrap();
+    let blocked = blocking.http_get(
+        HttpRequest {
+            url: UrlValue("https://app.example.org/".into()),
+            via_proxy: Some(UrlValue("http://203.0.113.99:8080".into())),
+            timeout_ms: 500,
+            attempt: 0,
+        },
+        &cx,
+    );
+    assert_eq!(blocked.unwrap_err().kind, OsErrorKind::PolicyBlocked);
+    assert_eq!(blocking.blocked_calls().len(), 1);
+
+    let allowing = EgressPolicy::new(
+        AllowHttpPlatform,
+        true,
+        vec!["app.example.org".into()],
+        vec![],
+    );
+    let _ = allowing.inventory(&cx).unwrap();
+    assert!(
+        allowing
+            .http_get(
+                HttpRequest {
+                    url: UrlValue("https://app.example.org/".into()),
+                    via_proxy: Some(UrlValue("http://192.168.1.5:8080".into())),
+                    timeout_ms: 500,
+                    attempt: 0,
+                },
+                &cx,
+            )
+            .is_ok()
+    );
+    assert!(
+        allowing
+            .http_get(
+                HttpRequest {
+                    url: UrlValue("https://app.example.org/".into()),
+                    via_proxy: Some(UrlValue("http://proxy.corp.local:8080".into())),
+                    timeout_ms: 500,
+                    attempt: 0,
+                },
+                &cx,
+            )
+            .is_ok()
+    );
+    assert!(
+        allowing
+            .http_get(
+                HttpRequest {
+                    url: UrlValue("https://app.corp.local/".into()),
+                    via_proxy: None,
+                    timeout_ms: 500,
+                    attempt: 0,
+                },
+                &cx,
+            )
+            .is_ok()
+    );
+    assert!(allowing.blocked_calls().is_empty());
+}
+
+#[test]
+fn proxy_bypass_matches_local_wildcards_and_ports() {
+    let local = vec!["<local>".to_owned()];
+    assert!(proxy_bypass_matches("intranet", &local));
+    assert!(proxy_bypass_matches("http://intranet/", &local));
+    assert!(proxy_bypass_matches("localhost", &local));
+    assert!(proxy_bypass_matches("http://localhost:8080/api", &local));
+    assert!(proxy_bypass_matches("127.0.0.1", &local));
+    assert!(proxy_bypass_matches("http://127.0.0.1:9000/", &local));
+    assert!(proxy_bypass_matches("[::1]", &local));
+    assert!(proxy_bypass_matches("http://[::1]:8080/", &local));
+    assert!(!proxy_bypass_matches("app.example.org", &local));
+    assert!(!proxy_bypass_matches("https://app.example.org/", &local));
+
+    let wild = vec!["*.corp.local".to_owned()];
+    assert!(proxy_bypass_matches("dc.corp.local", &wild));
+    assert!(proxy_bypass_matches("HTTP://DC.CORP.LOCAL/", &wild));
+    assert!(proxy_bypass_matches("corp.local", &wild));
+    assert!(!proxy_bypass_matches("evilcorp.local", &wild));
+
+    let subnet = vec!["10.*".to_owned()];
+    assert!(proxy_bypass_matches("http://10.20.30.40:8080/x", &subnet));
+    assert!(!proxy_bypass_matches("192.168.1.1", &subnet));
+
+    let exact_port = vec!["exact.host:8443".to_owned()];
+    assert!(proxy_bypass_matches("https://exact.host:8443/x", &exact_port));
+    assert!(!proxy_bypass_matches("https://exact.host/x", &exact_port));
+    assert!(!proxy_bypass_matches("http://exact.host:8080/x", &exact_port));
+
+    let scheme_pat = vec!["https://*.corp.local".to_owned()];
+    assert!(proxy_bypass_matches("https://svc.corp.local/", &scheme_pat));
+    assert!(!proxy_bypass_matches("http://svc.corp.local/", &scheme_pat));
+}
+
+#[test]
+fn replay_reproduces_mid_run_cancelled_recording() {
+    let cx = OpCtx::with_timeout(Duration::from_secs(1), CancellationToken::new());
+    let inv = PanicIfCalledPlatform.inventory(&cx).unwrap();
+    let rec = RecordingFile {
+        schema_version: RECORD_SCHEMA_VERSION,
+        config: DiagConfig::default_for(Scenario::Internet),
+        cancelled_at_start: false,
+        cancelled: true,
+        entries: vec![
+            RecordedEntry {
+                key: RequestKey::inventory(),
+                duration_ms: 1,
+                value: RecordedValue::Inventory(inv),
+            },
+            RecordedEntry {
+                key: RequestKey::proxy_config(),
+                duration_ms: 1,
+                value: RecordedValue::ProxyConfig(ProxyConfig::default()),
+            },
+        ],
+    };
+    let replay = ReplayPlatform::from_recording(rec).unwrap();
+    assert!(replay.replay_cancelled());
+    assert!(replay.inventory(&cx).is_ok());
+    assert!(replay.proxy_config(&cx).is_ok());
+    assert_eq!(
+        replay
+            .best_route("1.1.1.1".parse().unwrap(), None, &cx)
+            .unwrap_err()
+            .kind,
+        OsErrorKind::Cancelled
+    );
+    assert_eq!(
+        replay
+            .dns_query(
+                DnsRequest {
+                    name: HostName("example.com".into()),
+                    record_type: DnsRecordType::A,
+                    server: None,
+                    iface_index: None,
+                    bypass_cache: true,
+                    timeout_ms: 500,
+                    attempt: 0,
+                },
+                &cx,
+            )
+            .unwrap_err()
+            .kind,
+        OsErrorKind::Cancelled
+    );
+    assert!(replay.missing_keys().is_empty());
 }

@@ -27,4 +27,9 @@ pub trait Platform: Send + Sync {
     fn is_replay(&self) -> bool {
         false
     }
+
+    /// `true` для `ReplayPlatform`, если исходная запись была отменена до начала или в ходе прогона.
+    fn replay_cancelled(&self) -> bool {
+        false
+    }
 }

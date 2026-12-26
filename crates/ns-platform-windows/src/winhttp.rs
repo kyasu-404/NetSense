@@ -130,6 +130,12 @@ pub fn proxy_for_url(url: &UrlValue, cx: &OpCtx) -> Result<ProxyChoice, OsError>
     }
     let cfg = read_proxy_config()?;
     if !cfg.auto_detect && cfg.pac_url.is_none() {
+        if ns_platform::proxy_bypass_matches(&url.0, &cfg.proxy_bypass) {
+            return Ok(ProxyChoice {
+                applies: false,
+                ..Default::default()
+            });
+        }
         let applies = cfg.proxy.is_some();
         return Ok(ProxyChoice {
             applies,

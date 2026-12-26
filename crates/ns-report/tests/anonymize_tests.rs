@@ -207,6 +207,7 @@ fn canaries_never_leak_into_anonymized_report_or_recording() {
         schema_version: ns_platform::RECORD_SCHEMA_VERSION,
         config: cfg,
         cancelled_at_start: false,
+        cancelled: false,
         entries: vec![
             RecordedEntry {
                 key: RequestKey::inventory(),

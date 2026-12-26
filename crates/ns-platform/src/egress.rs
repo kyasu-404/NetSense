@@ -7,7 +7,8 @@ use crate::cancel::OpCtx;
 use crate::trait_def::Platform;
 use crate::types::{
     DnsOutcome, DnsRequest, HttpOutcome, HttpRequest, IcmpReply, IcmpRequest, Inventory,
-    ProxyChoice, ProxyConfig, Route, SystemData, SystemQuery, TcpOutcome, TcpRequest, url_host,
+    ProxyChoice, ProxyConfig, Route, SystemData, SystemQuery, TcpOutcome, TcpRequest, proxy_host,
+    url_host,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +213,7 @@ impl<P: Platform> EgressPolicy<P> {
             return Ok(());
         }
         if let Some(host) = url_host(url) {
-            if self.is_user_target_host(&host) {
+            if self.is_user_target_host(&host) || self.is_local_dns_name(&host) {
                 return Ok(());
             }
             if let Ok(ip) = host.parse::<IpAddr>()
@@ -223,6 +224,23 @@ impl<P: Platform> EgressPolicy<P> {
         }
         self.record_block(format!("http:{url}"));
         Err(OsError::policy_blocked("http_get"))
+    }
+
+    fn allow_http_proxy(&self, proxy: &str) -> Result<(), OsError> {
+        if !self.no_external {
+            return Ok(());
+        }
+        if let Some(host) = proxy_host(proxy) {
+            if let Ok(ip) = host.parse::<IpAddr>() {
+                if self.is_ip_local(ip) || self.is_user_target_ip(ip) {
+                    return Ok(());
+                }
+            } else if self.is_local_dns_name(&host) || self.is_user_target_host(&host) {
+                return Ok(());
+            }
+        }
+        self.record_block(format!("http_proxy:{proxy}"));
+        Err(OsError::policy_blocked("http_get_proxy"))
     }
 }
 
@@ -271,6 +289,9 @@ impl<P: Platform> Platform for EgressPolicy<P> {
 
     fn http_get(&self, req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
         self.allow_http(&req.url.0)?;
+        if let Some(proxy) = &req.via_proxy {
+            self.allow_http_proxy(&proxy.0)?;
+        }
         self.inner.http_get(req, cx)
     }
 
@@ -280,6 +301,10 @@ impl<P: Platform> Platform for EgressPolicy<P> {
 
     fn is_replay(&self) -> bool {
         self.inner.is_replay()
+    }
+
+    fn replay_cancelled(&self) -> bool {
+        self.inner.replay_cancelled()
     }
 }
 
@@ -316,5 +341,8 @@ impl<P: Platform + ?Sized> Platform for Arc<P> {
     }
     fn is_replay(&self) -> bool {
         (**self).is_replay()
+    }
+    fn replay_cancelled(&self) -> bool {
+        (**self).replay_cancelled()
     }
 }
