@@ -626,12 +626,6 @@ fn merge_dns_outcomes(
         .find(|o| o.outcome == DnsOutcomeKind::Nxdomain)
     {
         (DnsOutcomeKind::Nxdomain, o.rcode)
-    } else if let Some(o) = [a_ok.as_ref(), aaaa_ok.as_ref()]
-        .into_iter()
-        .flatten()
-        .find(|o| o.outcome == DnsOutcomeKind::Resolved)
-    {
-        (DnsOutcomeKind::Resolved, o.rcode)
     } else if any_err_cancelled
         || [a_ok.as_ref(), aaaa_ok.as_ref()]
             .into_iter()
@@ -639,6 +633,12 @@ fn merge_dns_outcomes(
             .any(|o| o.outcome == DnsOutcomeKind::Cancelled)
     {
         (DnsOutcomeKind::Cancelled, None)
+    } else if let Some(o) = [a_ok.as_ref(), aaaa_ok.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|o| o.outcome == DnsOutcomeKind::Resolved)
+    {
+        (DnsOutcomeKind::Resolved, o.rcode)
     } else {
         let first = a_ok
             .as_ref()
@@ -2026,6 +2026,18 @@ mod tests {
 
         let (res, _) = merge_dns_outcomes(
             Ok(mk_out(DnsOutcomeKind::Timeout)),
+            Err(OsError::cancelled("dns_aaaa")),
+        );
+        assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Cancelled);
+
+        let (res, _) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Resolved)),
+            Ok(mk_out(DnsOutcomeKind::Cancelled)),
+        );
+        assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Cancelled);
+
+        let (res, _) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Resolved)),
             Err(OsError::cancelled("dns_aaaa")),
         );
         assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Cancelled);
