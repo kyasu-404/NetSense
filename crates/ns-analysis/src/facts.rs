@@ -20,6 +20,7 @@ pub struct FactEvidence {
     pub gw_icmp_fail: Vec<ResultId>,
     pub ext_tcp_ok: Vec<ResultId>,
     pub ext_tcp_fail: Vec<ResultId>,
+    pub policy_denied: Vec<ResultId>,
     pub tgt_tcp: Vec<ResultId>,
     pub sys_dns_ok: Vec<ResultId>,
     pub sys_dns_fail: Vec<ResultId>,
@@ -55,6 +56,7 @@ impl FactEvidence {
             &mut self.gw_icmp_fail,
             &mut self.ext_tcp_ok,
             &mut self.ext_tcp_fail,
+            &mut self.policy_denied,
             &mut self.tgt_tcp,
             &mut self.sys_dns_ok,
             &mut self.sys_dns_fail,
@@ -642,6 +644,7 @@ pub fn extract_facts(
                 if on_path {
                     if *outcome == TcpResultKind::Denied {
                         f.policy_denied = Tri::True;
+                        f.fact_evidence.policy_denied.push(r.id.clone());
                     }
                     if *is_user_target {
                         f.fact_evidence.tgt_tcp.push(r.id.clone());

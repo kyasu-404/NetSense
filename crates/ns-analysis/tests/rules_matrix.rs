@@ -1633,3 +1633,97 @@ fn hypotheses_receive_distinct_rule_specific_evidence_contradictions_and_missing
         h03.missing
     );
 }
+
+#[test]
+fn h15_evidence_contains_only_denied_tcp_probe_id() {
+    use ns_analysis::analyze;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, Family, Observation, PathInfo, Scope, TargetId,
+        Timestamp,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Resource);
+    cfg.target = Some(TargetSpec::parse("203.0.113.10:443").unwrap());
+
+    let mk_tcp = |id: &str,
+                  ip: &str,
+                  fam: Family,
+                  is_control: bool,
+                  is_user_target: bool,
+                  outcome: TcpResultKind| CheckResult {
+        id: ResultId(id.into()),
+        check: CheckId::C10,
+        scope: Scope {
+            family: Some(fam),
+            target: Some(TargetId(format!("{ip}:443"))),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface: Some(Luid(1)),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 5,
+        timeout_ms: 3000,
+        status: if outcome == TcpResultKind::Ok {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Failed
+        },
+        observation: Observation::Tcp {
+            target: SensitiveIp(ip.parse().unwrap()),
+            port: 443,
+            is_control,
+            is_user_target,
+            is_unc_445: false,
+            outcome,
+            rtt_ms: None,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+
+    let results = vec![
+        mk_tcp(
+            "c10_ctrl_v4_timeout",
+            "1.1.1.1",
+            Family::V4,
+            true,
+            false,
+            TcpResultKind::Timeout,
+        ),
+        mk_tcp(
+            "c10_ctrl_v6_denied",
+            "2001:4860:4860::8888",
+            Family::V6,
+            true,
+            false,
+            TcpResultKind::Denied,
+        ),
+        mk_tcp(
+            "c10_target_ok",
+            "203.0.113.10",
+            Family::V4,
+            false,
+            true,
+            TcpResultKind::Ok,
+        ),
+    ];
+
+    let rep = analyze(
+        &results,
+        &cfg,
+        ReachLevel::Service,
+        None,
+        false,
+        vec![],
+        0,
+    );
+    let h15 = find(&rep, RuleId::H15).expect("H15 must be present");
+    assert_eq!(h15.state, HypothesisState::Active);
+    assert_eq!(
+        h15.evidence,
+        vec![ResultId("c10_ctrl_v6_denied".into())],
+        "H15.evidence must contain only the Denied probe ID"
+    );
+}

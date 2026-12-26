@@ -803,11 +803,7 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
             } else {
                 has_task_path_failure
             };
-            let denied_ev = if fe.ext_tcp_fail.is_empty() && fe.tgt_tcp.is_empty() {
-                fe.v6.clone()
-            } else {
-                merge_ev(&[&fe.ext_tcp_fail, &fe.tgt_tcp])
-            };
+            let denied_ev = fe.policy_denied.clone();
             let mut req_ev = Vec::new();
             if f.policy_denied == Tri::True {
                 req_ev.extend(denied_ev.iter().cloned());
