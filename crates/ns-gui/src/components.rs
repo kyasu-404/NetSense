@@ -33,6 +33,65 @@ pub fn caption(ui: &mut Ui, pal: &Palette, label: &str) {
     ui.label(RichText::new(label).size(13.0).color(pal.muted).strong());
 }
 
+pub fn measure_text_width(ui: &Ui, text: &str, font_id: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font_id, Color32::WHITE)
+        .size()
+        .x
+}
+
+pub fn measure_max_label_width(ui: &Ui, labels: &[&str], font_size: f32) -> f32 {
+    let font_id = FontId::proportional(font_size);
+    labels
+        .iter()
+        .map(|s| measure_text_width(ui, s, font_id.clone()))
+        .fold(0.0_f32, f32::max)
+}
+
+/// Вычисляет параметры адаптивной 2-колоночной таблицы «ключ — значение»:
+/// `(stacked, key_col_w, val_col_w)`. Если не хватает ширины для ключа и значения рядом,
+/// возвращает `stacked = true` для вертикального стека подпись-над-значением.
+pub fn kv_layout_metrics(ui: &Ui, keys: &[&str], min_val_width: f32) -> (bool, f32, f32) {
+    let avail = ui.available_width().max(120.0);
+    let max_key = measure_max_label_width(ui, keys, 13.0) + 8.0;
+    let spacing = 16.0;
+    let stacked = avail < max_key + spacing + min_val_width;
+    let key_w = max_key.min((avail * 0.48).max(90.0));
+    let val_w = (avail - key_w - spacing).max(120.0);
+    (stacked, key_w, val_w)
+}
+
+pub fn kv_key_label(ui: &mut Ui, pal: &Palette, text: &str, stacked: bool) {
+    let rt = RichText::new(text).size(13.0).color(pal.muted).strong();
+    if stacked {
+        ui.add(egui::Label::new(rt).wrap());
+    } else {
+        ui.add(egui::Label::new(rt).extend());
+    }
+}
+
+pub fn adaptive_button_wrap(ui: &Ui, text: &str) -> egui::TextWrapMode {
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let text_w = measure_text_width(ui, text, font_id);
+    let needed = text_w + ui.spacing().button_padding.x * 2.0 + 6.0;
+    let container_w = ui.max_rect().width().max(ui.available_width());
+    if needed <= container_w {
+        egui::TextWrapMode::Extend
+    } else {
+        egui::TextWrapMode::Wrap
+    }
+}
+
+fn adaptive_inline_wrap(ui: &Ui, text: &str, font_size: f32, extra_px: f32) -> egui::TextWrapMode {
+    let text_w = measure_text_width(ui, text, FontId::proportional(font_size));
+    let container_w = ui.max_rect().width().max(ui.available_width());
+    if text_w + extra_px <= container_w {
+        egui::TextWrapMode::Extend
+    } else {
+        egui::TextWrapMode::Wrap
+    }
+}
+
 pub fn info_tooltip(ui: &mut Ui, pal: &Palette, hint: &str) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), egui::Sense::click());
     let active = response.contains_pointer()
@@ -62,23 +121,53 @@ pub fn info_tooltip(ui: &mut Ui, pal: &Palette, hint: &str) {
     response.on_hover_cursor(egui::CursorIcon::Help);
 }
 
-pub fn primary_action_button(ui: &mut Ui, text: &str, fill: Color32, size: [f32; 2]) -> bool {
-    ui.add_sized(
-        size,
+pub fn primary_action_button_auto(ui: &mut Ui, text: &str, fill: Color32, min_height: f32) -> bool {
+    let wrap = adaptive_button_wrap(ui, text);
+    ui.add(
         Button::new(RichText::new(text).color(Color32::WHITE).strong())
+            .wrap_mode(wrap)
             .fill(fill)
-            .corner_radius(6),
+            .corner_radius(6)
+            .min_size(Vec2::new(0.0, min_height)),
     )
     .clicked()
 }
 
-pub fn secondary_button(ui: &mut Ui, pal: &Palette, text: &str, size: [f32; 2]) -> bool {
-    ui.add_sized(
-        size,
+pub fn primary_action_button_full(ui: &mut Ui, text: &str, fill: Color32, min_height: f32) -> bool {
+    let wrap = adaptive_button_wrap(ui, text);
+    let width = ui.available_width().max(80.0);
+    ui.add(
+        Button::new(RichText::new(text).color(Color32::WHITE).strong())
+            .wrap_mode(wrap)
+            .fill(fill)
+            .corner_radius(6)
+            .min_size(Vec2::new(width, min_height)),
+    )
+    .clicked()
+}
+
+pub fn secondary_button_auto(ui: &mut Ui, pal: &Palette, text: &str, min_height: f32) -> bool {
+    let wrap = adaptive_button_wrap(ui, text);
+    ui.add(
         Button::new(RichText::new(text).color(pal.ink))
+            .wrap_mode(wrap)
             .fill(pal.surface)
             .stroke(Stroke::new(1.0_f32, pal.line))
-            .corner_radius(6),
+            .corner_radius(6)
+            .min_size(Vec2::new(0.0, min_height)),
+    )
+    .clicked()
+}
+
+pub fn compact_button(ui: &mut Ui, pal: &Palette, text: &str) -> bool {
+    let wrap = adaptive_inline_wrap(ui, text, 12.5, 20.0);
+    ui.add(
+        Button::new(RichText::new(text).size(12.5).color(pal.ink))
+            .wrap_mode(wrap)
+            .fill(pal.surface)
+            .stroke(Stroke::new(1.0_f32, pal.line))
+            .corner_radius(5)
+            .min_size(Vec2::new(0.0, 24.0)),
     )
     .clicked()
 }
@@ -90,14 +179,28 @@ pub fn status_badge(ui: &mut Ui, pal: &Palette, tone: StatusTone, icon: &str, te
     } else {
         format!("{icon} {text}")
     };
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0_f32, fg))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(12.5).color(fg).strong());
-        });
+    let font_id = FontId::proportional(12.5);
+    let pad_x = 8.0_f32;
+    let pad_y = 3.0_f32;
+    let max_text_w =
+        (ui.max_rect().width().max(ui.available_width()) - pad_x * 2.0 - 2.0).max(40.0);
+    let galley = ui.painter().layout(label, font_id, fg, max_text_w);
+    let desired = Vec2::new(
+        galley.size().x + pad_x * 2.0,
+        (galley.size().y + pad_y * 2.0).max(22.0),
+    );
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0_f32, fg),
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, fg);
+    }
 }
 
 pub fn card_frame(pal: &Palette) -> Frame {

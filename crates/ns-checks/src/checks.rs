@@ -349,7 +349,16 @@ pub fn check_c05_neighbor(
     }
 }
 
-pub fn check_c06_icmp(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PingProbe {
+    pub seq: u8,
+    pub responder: Option<SensitiveIp>,
+    pub rtt_ms: Option<u32>,
+    pub replied: bool,
+    pub error: Option<OsError>,
+}
+
+pub fn ping_probes(
     id: String,
     target: SensitiveIp,
     iface: Option<Luid>,
@@ -357,7 +366,7 @@ pub fn check_c06_icmp(
     count: u8,
     platform: &dyn Platform,
     cx: &OpCtx,
-) -> CheckResult {
+) -> (CheckResult, Vec<PingProbe>) {
     let family = match target.0 {
         IpAddr::V4(_) => Family::V4,
         IpAddr::V6(_) => Family::V6,
@@ -367,6 +376,7 @@ pub fn check_c06_icmp(
     let mut rtt_sum = 0u64;
     let mut path_iface = None;
     let mut last_err = None;
+    let mut probes = Vec::with_capacity(count as usize);
 
     for attempt in 0..count {
         if cx.is_cancelled() {
@@ -393,8 +403,22 @@ pub fn check_c06_icmp(
                     received += 1;
                     rtt_sum += rep.rtt_ms.unwrap_or(0) as u64;
                 }
+                probes.push(PingProbe {
+                    seq: attempt + 1,
+                    responder: rep.responder,
+                    rtt_ms: rep.rtt_ms,
+                    replied: rep.replied,
+                    error: None,
+                });
             }
             Err(e) => {
+                probes.push(PingProbe {
+                    seq: attempt + 1,
+                    responder: None,
+                    rtt_ms: None,
+                    replied: false,
+                    error: Some(e.clone()),
+                });
                 last_err = Some(e);
                 break;
             }
@@ -417,7 +441,7 @@ pub fn check_c06_icmp(
         CheckStatus::Failed
     };
 
-    CheckResult {
+    let result = CheckResult {
         id: ResultId(id),
         check: CheckId::C06,
         scope: Scope {
@@ -448,7 +472,20 @@ pub fn check_c06_icmp(
         },
         os_error: last_err,
         depends_on: vec![],
-    }
+    };
+    (result, probes)
+}
+
+pub fn check_c06_icmp(
+    id: String,
+    target: SensitiveIp,
+    iface: Option<Luid>,
+    source_ip: Option<SensitiveIp>,
+    count: u8,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    ping_probes(id, target, iface, source_ip, count, platform, cx).0
 }
 
 pub fn check_c07_proxy_config(id: String, platform: &dyn Platform, cx: &OpCtx) -> CheckResult {
@@ -1426,22 +1463,33 @@ pub fn check_c17_counters_delta(
     }
 }
 
-pub fn check_c18_path_mtu(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtuProbe {
+    pub payload_size: u16,
+    pub total_bytes: u32,
+    pub replied: bool,
+    pub too_big: bool,
+    pub rtt_ms: Option<u32>,
+    pub error: Option<OsError>,
+}
+
+pub fn path_mtu_probes(
     id: String,
     target: SensitiveIp,
     iface: Option<Luid>,
     iface_mtu: u32,
     platform: &dyn Platform,
     cx: &OpCtx,
-) -> CheckResult {
+) -> (CheckResult, Vec<MtuProbe>) {
     let header = match target.0 {
         IpAddr::V4(_) => 28u32,
         IpAddr::V6(_) => 48u32,
     };
     let small_payload = 548u16; // 576 IPv4 packet
     let full_payload = iface_mtu.saturating_sub(header).min(u16::MAX as u32) as u16;
+    let mut probes = Vec::new();
 
-    let probe = |size: u16| -> Option<(bool, bool)> {
+    let mut probe = |size: u16| -> Option<(bool, bool)> {
         let req = IcmpRequest {
             target,
             source_iface: iface,
@@ -1452,16 +1500,72 @@ pub fn check_c18_path_mtu(
             timeout_ms: 1000,
             attempt: 0,
         };
-        platform
-            .icmp_echo(req, cx)
-            .ok()
-            .map(|r| (r.replied, r.too_big))
+        match platform.icmp_echo(req, cx) {
+            Ok(r) => {
+                probes.push(MtuProbe {
+                    payload_size: size,
+                    total_bytes: size as u32 + header,
+                    replied: r.replied,
+                    too_big: r.too_big,
+                    rtt_ms: r.rtt_ms,
+                    error: None,
+                });
+                Some((r.replied, r.too_big))
+            }
+            Err(e) => {
+                probes.push(MtuProbe {
+                    payload_size: size,
+                    total_bytes: size as u32 + header,
+                    replied: false,
+                    too_big: false,
+                    rtt_ms: None,
+                    error: Some(e),
+                });
+                None
+            }
+        }
     };
 
     let (small_ok, _) = match probe(small_payload) {
         Some(v) => v,
         None => {
-            return CheckResult {
+            return (
+                CheckResult {
+                    id: ResultId(id),
+                    check: CheckId::C18,
+                    scope: Scope {
+                        iface,
+                        target: Some(TargetId(target.to_string())),
+                        ..Default::default()
+                    },
+                    path: PathInfo {
+                        iface,
+                        remote: Some(target),
+                        ..Default::default()
+                    },
+                    started: Timestamp(0),
+                    duration_ms: 0,
+                    timeout_ms: 15000,
+                    status: CheckStatus::Unavailable,
+                    observation: Observation::PathMtu {
+                        iface_mtu,
+                        small_ok: None,
+                        full_ok: None,
+                        max_ok: None,
+                        too_big: None,
+                        large_fails: None,
+                    },
+                    os_error: None,
+                    depends_on: vec![],
+                },
+                probes,
+            );
+        }
+    };
+
+    if !small_ok {
+        return (
+            CheckResult {
                 id: ResultId(id),
                 check: CheckId::C18,
                 scope: Scope {
@@ -1480,47 +1584,17 @@ pub fn check_c18_path_mtu(
                 status: CheckStatus::Unavailable,
                 observation: Observation::PathMtu {
                     iface_mtu,
-                    small_ok: None,
+                    small_ok: Some(false),
                     full_ok: None,
                     max_ok: None,
-                    too_big: None,
+                    too_big: Some(false),
                     large_fails: None,
                 },
                 os_error: None,
                 depends_on: vec![],
-            };
-        }
-    };
-
-    if !small_ok {
-        return CheckResult {
-            id: ResultId(id),
-            check: CheckId::C18,
-            scope: Scope {
-                iface,
-                target: Some(TargetId(target.to_string())),
-                ..Default::default()
             },
-            path: PathInfo {
-                iface,
-                remote: Some(target),
-                ..Default::default()
-            },
-            started: Timestamp(0),
-            duration_ms: 0,
-            timeout_ms: 15000,
-            status: CheckStatus::Unavailable,
-            observation: Observation::PathMtu {
-                iface_mtu,
-                small_ok: Some(false),
-                full_ok: None,
-                max_ok: None,
-                too_big: Some(false),
-                large_fails: None,
-            },
-            os_error: None,
-            depends_on: vec![],
-        };
+            probes,
+        );
     }
 
     let (full_ok, full_too_big) = probe(full_payload).unwrap_or((false, false));
@@ -1551,42 +1625,56 @@ pub fn check_c18_path_mtu(
         }
     }
 
-    CheckResult {
-        id: ResultId(id),
-        check: CheckId::C18,
-        scope: Scope {
-            iface,
-            target: Some(TargetId(target.to_string())),
-            ..Default::default()
-        },
-        path: PathInfo {
-            iface,
-            remote: Some(target),
-            ..Default::default()
-        },
-        started: Timestamp(0),
-        duration_ms: 0,
-        timeout_ms: 15000,
-        status: if full_ok {
-            CheckStatus::Ok
-        } else {
-            CheckStatus::Warning
-        },
-        observation: Observation::PathMtu {
-            iface_mtu,
-            small_ok: Some(true),
-            full_ok: Some(full_ok),
-            max_ok: if full_ok {
-                Some(iface_mtu)
-            } else {
-                Some(best_payload as u32 + header)
+    (
+        CheckResult {
+            id: ResultId(id),
+            check: CheckId::C18,
+            scope: Scope {
+                iface,
+                target: Some(TargetId(target.to_string())),
+                ..Default::default()
             },
-            too_big: Some(any_too_big),
-            large_fails: Some(!full_ok),
+            path: PathInfo {
+                iface,
+                remote: Some(target),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 15000,
+            status: if full_ok {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warning
+            },
+            observation: Observation::PathMtu {
+                iface_mtu,
+                small_ok: Some(true),
+                full_ok: Some(full_ok),
+                max_ok: if full_ok {
+                    Some(iface_mtu)
+                } else {
+                    Some(best_payload as u32 + header)
+                },
+                too_big: Some(any_too_big),
+                large_fails: Some(!full_ok),
+            },
+            os_error: None,
+            depends_on: vec![],
         },
-        os_error: None,
-        depends_on: vec![],
-    }
+        probes,
+    )
+}
+
+pub fn check_c18_path_mtu(
+    id: String,
+    target: SensitiveIp,
+    iface: Option<Luid>,
+    iface_mtu: u32,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> CheckResult {
+    path_mtu_probes(id, target, iface, iface_mtu, platform, cx).0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2140,6 +2228,142 @@ mod tests {
             res.observation,
             Observation::Http {
                 control_match: Some(true),
+                ..
+            }
+        ));
+    }
+
+    struct CountingIcmpPlatform {
+        calls: std::sync::atomic::AtomicUsize,
+        mtu_ceiling: u32,
+        fail_attempt: Option<u8>,
+    }
+
+    impl Platform for CountingIcmpPlatform {
+        fn inventory(&self, _cx: &OpCtx) -> Result<Inventory, OsError> {
+            unimplemented!()
+        }
+        fn best_route(
+            &self,
+            _dst: IpAddr,
+            _iface: Option<Luid>,
+            _cx: &OpCtx,
+        ) -> Result<Route, OsError> {
+            unimplemented!()
+        }
+        fn proxy_config(&self, _cx: &OpCtx) -> Result<ProxyConfig, OsError> {
+            unimplemented!()
+        }
+        fn proxy_for_url(&self, _url: &UrlValue, _cx: &OpCtx) -> Result<ProxyChoice, OsError> {
+            unimplemented!()
+        }
+        fn icmp_echo(&self, req: IcmpRequest, _cx: &OpCtx) -> Result<IcmpReply, OsError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if req.dont_fragment {
+                let total = req.payload_size as u32 + 28;
+                if total <= self.mtu_ceiling {
+                    return Ok(IcmpReply {
+                        replied: true,
+                        too_big: false,
+                        rtt_ms: Some(4),
+                        responder: Some(req.target),
+                        path_iface: req.source_iface,
+                    });
+                }
+                return Ok(IcmpReply {
+                    replied: false,
+                    too_big: true,
+                    rtt_ms: None,
+                    responder: None,
+                    path_iface: req.source_iface,
+                });
+            }
+            if self.fail_attempt == Some(req.attempt) {
+                return Ok(IcmpReply {
+                    replied: false,
+                    too_big: false,
+                    rtt_ms: None,
+                    responder: None,
+                    path_iface: req.source_iface,
+                });
+            }
+            Ok(IcmpReply {
+                replied: true,
+                too_big: false,
+                rtt_ms: Some(10 + idx as u32),
+                responder: Some(req.target),
+                path_iface: req.source_iface,
+            })
+        }
+        fn tcp_connect(&self, _req: TcpRequest, _cx: &OpCtx) -> Result<TcpOutcome, OsError> {
+            unimplemented!()
+        }
+        fn dns_query(&self, _req: DnsRequest, _cx: &OpCtx) -> Result<DnsOutcome, OsError> {
+            unimplemented!()
+        }
+        fn http_get(&self, _req: HttpRequest, _cx: &OpCtx) -> Result<HttpOutcome, OsError> {
+            unimplemented!()
+        }
+        fn system_info(&self, _what: SystemQuery, _cx: &OpCtx) -> Result<SystemData, OsError> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn ping_probes_collects_each_attempt_in_single_network_pass() {
+        let plat = CountingIcmpPlatform {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            mtu_ceiling: 1500,
+            fail_attempt: Some(1),
+        };
+        let cx = OpCtx::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let target = SensitiveIp("1.1.1.1".parse().unwrap());
+
+        let (res, probes) = ping_probes("tool_ping".into(), target, None, None, 4, &plat, &cx);
+        assert_eq!(plat.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(probes.len(), 4);
+        assert_eq!(probes[0].seq, 1);
+        assert!(probes[0].replied);
+        assert_eq!(probes[0].rtt_ms, Some(10));
+        assert_eq!(probes[1].seq, 2);
+        assert!(!probes[1].replied);
+        assert_eq!(probes[1].rtt_ms, None);
+        assert_eq!(res.status, CheckStatus::Ok);
+        assert!(matches!(
+            res.observation,
+            Observation::Icmp {
+                sent: 4,
+                received: 3,
+                loss_pct: Some(25),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn path_mtu_probes_records_every_tested_size_in_single_network_pass() {
+        let plat = CountingIcmpPlatform {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            mtu_ceiling: 1400,
+            fail_attempt: None,
+        };
+        let cx = OpCtx::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let target = SensitiveIp("1.1.1.1".parse().unwrap());
+
+        let (res, probes) = path_mtu_probes("tool_mtu".into(), target, None, 1500, &plat, &cx);
+        assert_eq!(probes.len(), plat.calls.load(Ordering::SeqCst));
+        assert!(probes.len() >= 3);
+        assert_eq!(probes[0].total_bytes, 576);
+        assert!(probes[0].replied);
+        assert_eq!(probes[1].total_bytes, 1500);
+        assert!(!probes[1].replied);
+        assert!(probes[1].too_big);
+        assert!(matches!(
+            res.observation,
+            Observation::PathMtu {
+                iface_mtu: 1500,
+                max_ok: Some(1400),
+                too_big: Some(true),
                 ..
             }
         ));

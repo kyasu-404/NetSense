@@ -8,10 +8,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeMode;
 
+pub const DEFAULT_UI_SCALE_PCT: u16 = 100;
+pub const MIN_UI_SCALE_PCT: u16 = 85;
+pub const MAX_UI_SCALE_PCT: u16 = 150;
+
+fn default_ui_scale_pct() -> u16 {
+    DEFAULT_UI_SCALE_PCT
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub theme: ThemeMode,
+    #[serde(default = "default_ui_scale_pct")]
+    pub ui_scale_pct: u16,
     pub default_mode: RunMode,
     pub no_external: bool,
     pub anonymize_default: bool,
@@ -24,10 +34,90 @@ pub struct AppSettings {
     pub control_https_urls: Vec<String>,
 }
 
+impl AppSettings {
+    pub fn clamped_ui_scale_pct(&self) -> u16 {
+        self.ui_scale_pct.clamp(MIN_UI_SCALE_PCT, MAX_UI_SCALE_PCT)
+    }
+
+    /// Коэффициент масштабирования для `egui::Context::set_zoom_factor`.
+    /// НЕ умножается вручную на DPI Windows — egui сам вычисляет `zoom_factor * native_pixels_per_point`.
+    pub fn ui_zoom_factor(&self) -> f32 {
+        f32::from(self.clamped_ui_scale_pct()) / 100.0
+    }
+}
+
+pub fn ms_to_seconds_f64(ms: u32) -> f64 {
+    f64::from(ms) / 1000.0
+}
+
+pub fn seconds_to_ms_u32(secs: f64, min_ms: u32, max_ms: u32) -> u32 {
+    if !secs.is_finite() {
+        return min_ms;
+    }
+    let raw = (secs * 1000.0).round();
+    raw.clamp(f64::from(min_ms), f64::from(max_ms)) as u32
+}
+
+pub fn format_budget_seconds(ms: u32) -> String {
+    if ms.is_multiple_of(1000) {
+        format!("{} с", ms / 1000)
+    } else {
+        let num = format!("{:.3}", f64::from(ms) / 1000.0);
+        let trimmed = num.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed} с")
+    }
+}
+
+pub fn validate_phase_budgets(b: &PhaseBudgets) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let quick_sum = b
+        .p0_ms
+        .saturating_add(b.p1_ms)
+        .saturating_add(b.p2_ms)
+        .saturating_add(b.p3_ms);
+    if b.quick_total_ms < quick_sum {
+        warnings.push(format!(
+            "Общий лимит быстрого режима ({}) меньше суммы этапов P0–P3 ({}). При запуске будет расширен до {}.",
+            format_budget_seconds(b.quick_total_ms),
+            format_budget_seconds(quick_sum),
+            format_budget_seconds(quick_sum),
+        ));
+    }
+    let ext_sum = quick_sum.saturating_add(b.p4_ms);
+    let ext_min = ext_sum.max(b.quick_total_ms);
+    if b.extended_total_ms < ext_min {
+        warnings.push(format!(
+            "Общий лимит расширенного режима ({}) меньше требуемого минимума ({}). При запуске будет расширен до {}.",
+            format_budget_seconds(b.extended_total_ms),
+            format_budget_seconds(ext_min),
+            format_budget_seconds(ext_min),
+        ));
+    }
+    warnings
+}
+
+pub fn normalized_phase_budgets(b: &PhaseBudgets) -> PhaseBudgets {
+    let mut out = b.clone();
+    let quick_sum = out
+        .p0_ms
+        .saturating_add(out.p1_ms)
+        .saturating_add(out.p2_ms)
+        .saturating_add(out.p3_ms);
+    if out.quick_total_ms < quick_sum {
+        out.quick_total_ms = quick_sum;
+    }
+    let ext_min = quick_sum.saturating_add(out.p4_ms).max(out.quick_total_ms);
+    if out.extended_total_ms < ext_min {
+        out.extended_total_ms = ext_min;
+    }
+    out
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemeMode::System,
+            ui_scale_pct: DEFAULT_UI_SCALE_PCT,
             default_mode: RunMode::Quick,
             no_external: false,
             anonymize_default: false,
@@ -309,7 +399,7 @@ impl SettingsStore {
         cfg.target = target;
         cfg.selected_adapter = selected_adapter;
         cfg.no_external = no_external || scenario == Scenario::Lan;
-        cfg.phase_budgets_ms = self.settings.phase_budgets_ms.clone();
+        cfg.phase_budgets_ms = normalized_phase_budgets(&self.settings.phase_budgets_ms);
 
         let v4: Vec<SensitiveIp> = self
             .settings
@@ -600,5 +690,56 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_config_without_ui_scale_loads_at_100_percent() {
+        let legacy_json = r#"{
+            "theme": "dark",
+            "default_mode": "extended",
+            "no_external": true
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.ui_scale_pct, 100);
+        assert!((parsed.ui_zoom_factor() - 1.0).abs() < f32::EPSILON);
+
+        let mut clamped = parsed;
+        clamped.ui_scale_pct = 40;
+        assert_eq!(clamped.clamped_ui_scale_pct(), MIN_UI_SCALE_PCT);
+        clamped.ui_scale_pct = 300;
+        assert_eq!(clamped.clamped_ui_scale_pct(), MAX_UI_SCALE_PCT);
+    }
+
+    #[test]
+    fn seconds_conversion_preserves_millisecond_precision_and_checks_total_limits() {
+        for ms in [500u32, 1250, 2250, 4001, 13_500, 30_000, 120_000] {
+            let s = ms_to_seconds_f64(ms);
+            assert_eq!(seconds_to_ms_u32(s, 500, 300_000), ms);
+        }
+        assert_eq!(format_budget_seconds(2_000), "2 с");
+        assert_eq!(format_budget_seconds(2_500), "2.5 с");
+        assert_eq!(format_budget_seconds(2_250), "2.25 с");
+        assert_eq!(format_budget_seconds(4_001), "4.001 с");
+
+        let bad = PhaseBudgets {
+            p0_ms: 3_000,
+            p1_ms: 5_000,
+            p2_ms: 8_000,
+            p3_ms: 14_000,
+            p4_ms: 5_000,
+            quick_total_ms: 15_000,
+            extended_total_ms: 20_000,
+        };
+        let warns = validate_phase_budgets(&bad);
+        assert_eq!(
+            warns.len(),
+            2,
+            "expected quick & extended warnings: {warns:?}"
+        );
+
+        let norm = normalized_phase_budgets(&bad);
+        assert_eq!(norm.quick_total_ms, 30_000);
+        assert_eq!(norm.extended_total_ms, 35_000);
+        assert!(validate_phase_budgets(&norm).is_empty());
     }
 }

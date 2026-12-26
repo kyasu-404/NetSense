@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use ns_analysis::analyze;
 use ns_checks::{
-    check_c06_icmp, check_c08_dns_system, check_c09_dns_direct, check_c10_tcp, check_c11_http,
-    check_c18_path_mtu, trace_route_hops,
+    MtuProbe, PingProbe, TraceHop, check_c08_dns_system, check_c09_dns_direct, check_c10_tcp,
+    check_c11_http, path_mtu_probes, ping_probes, trace_route_hops,
 };
 use ns_model::{
     AdapterKind, CheckResult, CheckStatus, HostName, Luid, RunMode, Scenario, SensitiveIp,
@@ -118,6 +118,18 @@ impl ToolKind {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletedRunSnapshot {
+    pub scenario: Scenario,
+    pub mode: RunMode,
+    pub no_external: bool,
+    pub selected_adapter_luid: Option<Luid>,
+    pub selected_adapter_name: String,
+    pub target: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub completed_local_time: String,
+}
+
 pub enum DiagMessage {
     Progress(PhaseProgress),
     Finished {
@@ -135,9 +147,37 @@ pub struct AdaptersMessage {
     pub error: Option<String>,
 }
 
-pub struct ToolMessage {
+#[derive(Debug, Clone)]
+pub enum ToolTableData {
+    Ping {
+        target_ip: IpAddr,
+        probes: Vec<PingProbe>,
+    },
+    Traceroute {
+        target_ip: IpAddr,
+        hops: Vec<TraceHop>,
+    },
+    Mtu {
+        target_ip: IpAddr,
+        iface_mtu: u32,
+        probes: Vec<MtuProbe>,
+    },
+    Dns,
+    Tcp,
+    Http,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolResultRecord {
+    pub kind: ToolKind,
+    pub target_label: String,
     pub result: CheckResult,
-    pub summary: String,
+    pub summary_text: String,
+    pub table: ToolTableData,
+}
+
+pub struct ToolMessage {
+    pub record: ToolResultRecord,
 }
 
 pub struct NetSenseApp {
@@ -165,6 +205,10 @@ pub struct NetSenseApp {
 
     pub last_report: Option<ReportDocument>,
     pub last_recording: Option<RecordingFile>,
+    pub pending_run_snapshot: Option<CompletedRunSnapshot>,
+    pub last_run_snapshot: Option<CompletedRunSnapshot>,
+    pub focused_check_id: Option<String>,
+    pub scroll_to_focused_check: bool,
     pub status_toast: Option<(String, bool)>,
     pub preview_modal: Option<AnonymizationPreview>,
 
@@ -181,6 +225,7 @@ pub struct NetSenseApp {
     pub adapter_search: String,
     pub adapter_filter: AdapterFilter,
     pub selected_adapter_detail: Option<Luid>,
+    pub adapters_copy_notice: Option<String>,
 
     // Инструменты
     pub tool_kind: ToolKind,
@@ -192,7 +237,8 @@ pub struct NetSenseApp {
     pub tool_rx: Option<Receiver<ToolMessage>>,
     pub tool_cancel: Option<CancellationToken>,
     pub tool_started: Option<Instant>,
-    pub tool_last_result: Option<(CheckResult, String)>,
+    pub tool_last_result: Option<ToolResultRecord>,
+    pub tool_copy_notice: Option<String>,
     pub tool_error: Option<String>,
 
     // Настройки (буферы редактирования текстовых списков)
@@ -243,6 +289,10 @@ impl NetSenseApp {
             diag_results_so_far: 0,
             last_report: None,
             last_recording: None,
+            pending_run_snapshot: None,
+            last_run_snapshot: None,
+            focused_check_id: None,
+            scroll_to_focused_check: false,
             status_toast: None,
             preview_modal: None,
             adapters: Vec::new(),
@@ -257,6 +307,7 @@ impl NetSenseApp {
             adapter_search: String::new(),
             adapter_filter: AdapterFilter::All,
             selected_adapter_detail: None,
+            adapters_copy_notice: None,
             tool_kind: ToolKind::Ping,
             tool_target: "1.1.1.1".to_owned(),
             tool_port: "443".to_owned(),
@@ -267,6 +318,7 @@ impl NetSenseApp {
             tool_cancel: None,
             tool_started: None,
             tool_last_result: None,
+            tool_copy_notice: None,
             tool_error: None,
             settings_ipv4_buf,
             settings_ipv6_buf,
@@ -318,17 +370,19 @@ impl NetSenseApp {
 
     pub fn save_settings(&mut self) {
         self.apply_settings_buffers();
+        self.store.settings.ui_scale_pct = self.store.settings.clamped_ui_scale_pct();
         self.store.save();
-        self.append_url_validation_warnings();
+        self.append_settings_validation_warnings();
     }
 
     pub fn set_settings_directory(&mut self, dir: std::path::PathBuf) {
         self.apply_settings_buffers();
+        self.store.settings.ui_scale_pct = self.store.settings.clamped_ui_scale_pct();
         self.store.set_directory(dir);
-        self.append_url_validation_warnings();
+        self.append_settings_validation_warnings();
     }
 
-    fn append_url_validation_warnings(&mut self) {
+    fn append_settings_validation_warnings(&mut self) {
         let mut warnings = Vec::new();
         if let (_, Some(rejected_http)) = self.store.validate_control_http_url() {
             warnings.push(format!(
@@ -342,6 +396,9 @@ impl NetSenseApp {
                 rejected_https.join(", ")
             ));
         }
+        warnings.extend(crate::settings::validate_phase_budgets(
+            &self.store.settings.phase_budgets_ms,
+        ));
         if warnings.is_empty() {
             return;
         }
@@ -355,6 +412,50 @@ impl NetSenseApp {
     pub fn set_theme(&mut self, ctx: &egui::Context, mode: crate::theme::ThemeMode) {
         self.store.settings.theme = mode;
         apply_theme_mode(ctx, mode);
+    }
+
+    pub fn set_ui_scale_pct(&mut self, ctx: &egui::Context, pct: u16) {
+        let clamped = pct.clamp(
+            crate::settings::MIN_UI_SCALE_PCT,
+            crate::settings::MAX_UI_SCALE_PCT,
+        );
+        self.store.settings.ui_scale_pct = clamped;
+        ctx.set_zoom_factor(self.store.settings.ui_zoom_factor());
+    }
+
+    pub fn reset_appearance_defaults(&mut self, ctx: &egui::Context) {
+        let def = crate::settings::AppSettings::default();
+        self.set_theme(ctx, def.theme);
+        self.set_ui_scale_pct(ctx, def.ui_scale_pct);
+    }
+
+    pub fn reset_diag_defaults(&mut self) {
+        let def = crate::settings::AppSettings::default();
+        self.store.settings.default_mode = def.default_mode;
+        self.store.settings.no_external = def.no_external;
+        self.store.settings.anonymize_default = def.anonymize_default;
+        self.store.settings.technical_default = def.technical_default;
+    }
+
+    pub fn reset_budget_defaults(&mut self) {
+        self.store.settings.phase_budgets_ms = ns_model::PhaseBudgets::default();
+    }
+
+    pub fn reset_target_defaults(&mut self) {
+        let def = crate::settings::AppSettings::default();
+        self.store.settings.ipv4_targets = def.ipv4_targets;
+        self.store.settings.ipv6_targets = def.ipv6_targets;
+        self.store.settings.dns_names = def.dns_names;
+        self.store.settings.control_http_url = def.control_http_url;
+        self.store.settings.control_https_urls = def.control_https_urls;
+        self.sync_settings_buffers();
+    }
+
+    pub fn reset_all_settings(&mut self, ctx: &egui::Context) {
+        self.store.settings = crate::settings::AppSettings::default();
+        self.sync_settings_buffers();
+        self.set_theme(ctx, self.store.settings.theme);
+        self.set_ui_scale_pct(ctx, self.store.settings.ui_scale_pct);
     }
 
     pub fn start_adapters_refresh(&mut self, ctx: &egui::Context) {
@@ -451,6 +552,34 @@ impl NetSenseApp {
             self.selected_adapter,
             self.no_external,
         );
+        let selected_adapter_name = cfg
+            .selected_adapter
+            .map(|luid| {
+                self.adapters
+                    .iter()
+                    .find(|a| a.luid == luid)
+                    .map(|a| {
+                        if a.friendly_name.is_empty() {
+                            a.description.clone()
+                        } else {
+                            a.friendly_name.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| format!("0x{:016X}", luid.0))
+            })
+            .unwrap_or_else(|| "Автовыбор (Windows)".to_owned());
+        self.pending_run_snapshot = Some(CompletedRunSnapshot {
+            scenario: cfg.scenario,
+            mode: cfg.mode,
+            no_external: cfg.no_external,
+            selected_adapter_luid: cfg.selected_adapter,
+            selected_adapter_name,
+            target: cfg.target.as_ref().map(|t| t.target_id()),
+            duration_ms: None,
+            completed_local_time: String::new(),
+        });
+        self.focused_check_id = None;
+        self.scroll_to_focused_check = false;
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel();
         self.diag_cancel = Some(cancel.clone());
@@ -537,6 +666,7 @@ impl NetSenseApp {
             return;
         }
         self.tool_error = None;
+        self.tool_copy_notice = None;
         self.tool_last_result = None;
 
         let target_raw = self.tool_target.trim().to_owned();
@@ -599,38 +729,33 @@ impl NetSenseApp {
                 _ => Duration::from_secs(10),
             };
             let cx = OpCtx::with_timeout(timeout, cancel);
+            let started_at = Instant::now();
 
-            let (result, custom_summary) = match kind {
-                ToolKind::Ping => {
-                    let ip = match target_raw.parse::<IpAddr>() {
-                        Ok(ip) => ip,
-                        Err(_) => {
-                            let host = HostName(target_raw.clone());
-                            let r = check_c08_dns_system(
-                                "tool_dns_pre".to_owned(),
-                                &host,
-                                true,
-                                selected_luid.zip(selected_if_index),
-                                &win,
-                                &cx,
-                            );
-                            match r.observation {
-                                ns_model::Observation::DnsSystem { addrs, .. }
-                                    if !addrs.is_empty() =>
-                                {
-                                    addrs[0].0
-                                }
-                                _ => {
-                                    let summary = summarize_observation(&r.observation);
-                                    let _ = tx.send(ToolMessage { result: r, summary });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                }
-                            }
-                        }
-                    };
-                    (
-                        check_c06_icmp(
+            let resolve_target_ip = |raw: &str| -> Result<IpAddr, Box<CheckResult>> {
+                if let Ok(ip) = raw.parse::<IpAddr>() {
+                    return Ok(ip);
+                }
+                let host = HostName(raw.to_owned());
+                let r = check_c08_dns_system(
+                    "tool_dns_pre".to_owned(),
+                    &host,
+                    true,
+                    selected_luid.zip(selected_if_index),
+                    &win,
+                    &cx,
+                );
+                match &r.observation {
+                    ns_model::Observation::DnsSystem { addrs, .. } if !addrs.is_empty() => {
+                        Ok(addrs[0].0)
+                    }
+                    _ => Err(Box::new(r)),
+                }
+            };
+
+            let (mut result, table, custom_summary) = match kind {
+                ToolKind::Ping => match resolve_target_ip(&target_raw) {
+                    Ok(ip) => {
+                        let (r, probes) = ping_probes(
                             "tool_ping".to_owned(),
                             SensitiveIp(ip),
                             selected_luid,
@@ -638,41 +763,43 @@ impl NetSenseApp {
                             count,
                             &win,
                             &cx,
-                        ),
-                        None,
-                    )
-                }
-                ToolKind::Tcp => {
-                    let p = port.unwrap_or(443);
-                    let ip = match target_raw.parse::<IpAddr>() {
-                        Ok(ip) => ip,
-                        Err(_) => {
-                            let host = HostName(target_raw.clone());
-                            let r = check_c08_dns_system(
-                                "tool_dns_pre".to_owned(),
-                                &host,
-                                true,
-                                selected_luid.zip(selected_if_index),
-                                &win,
-                                &cx,
-                            );
-                            match r.observation {
-                                ns_model::Observation::DnsSystem { addrs, .. }
-                                    if !addrs.is_empty() =>
-                                {
-                                    addrs[0].0
-                                }
-                                _ => {
-                                    let summary = summarize_observation(&r.observation);
-                                    let _ = tx.send(ToolMessage { result: r, summary });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                }
-                            }
+                        );
+                        let mut lines =
+                            vec![format!("Ping {target_raw} ({ip}), проб: {}", probes.len())];
+                        for p in &probes {
+                            let who = p
+                                .responder
+                                .map(|a| a.0.to_string())
+                                .unwrap_or_else(|| "—".to_owned());
+                            let rtt = p
+                                .rtt_ms
+                                .map(|ms| format!("{ms} мс"))
+                                .unwrap_or_else(|| "—".to_owned());
+                            let st = if p.replied {
+                                "OK"
+                            } else if p.error.is_some() {
+                                "Ошибка"
+                            } else {
+                                "Таймаут"
+                            };
+                            lines.push(format!("#{:<2}  {:<24}  {:<10}  {st}", p.seq, who, rtt));
                         }
-                    };
-                    (
-                        check_c10_tcp(
+                        lines.push(summarize_observation(&r.observation));
+                        (
+                            r,
+                            ToolTableData::Ping {
+                                target_ip: ip,
+                                probes,
+                            },
+                            Some(lines.join("\n")),
+                        )
+                    }
+                    Err(r) => (*r, ToolTableData::Dns, None),
+                },
+                ToolKind::Tcp => match resolve_target_ip(&target_raw) {
+                    Ok(ip) => {
+                        let p = port.unwrap_or(443);
+                        let r = check_c10_tcp(
                             "tool_tcp".to_owned(),
                             SensitiveIp(ip),
                             p,
@@ -683,12 +810,13 @@ impl NetSenseApp {
                             TargetId(format!("{target_raw}:{p}")),
                             &win,
                             &cx,
-                        ),
-                        None,
-                    )
-                }
+                        );
+                        (r, ToolTableData::Tcp, None)
+                    }
+                    Err(r) => (*r, ToolTableData::Dns, None),
+                },
                 ToolKind::Dns => {
-                    let host = HostName(target_raw);
+                    let host = HostName(target_raw.clone());
                     let r = if let Some(srv) = dns_server {
                         check_c09_dns_direct(
                             "tool_dns_direct".to_owned(),
@@ -708,13 +836,13 @@ impl NetSenseApp {
                             &cx,
                         )
                     };
-                    (r, None)
+                    (r, ToolTableData::Dns, None)
                 }
                 ToolKind::Http => {
                     let url_str = if target_raw.starts_with("http://")
                         || target_raw.starts_with("https://")
                     {
-                        target_raw
+                        target_raw.clone()
                     } else {
                         format!("https://{target_raw}/")
                     };
@@ -744,114 +872,106 @@ impl NetSenseApp {
                             depends_on: vec![],
                         },
                     };
-                    (r, None)
+                    (r, ToolTableData::Http, None)
                 }
-                ToolKind::Mtu => {
-                    let ip = match target_raw.parse::<IpAddr>() {
-                        Ok(ip) => ip,
-                        Err(_) => {
-                            let host = HostName(target_raw.clone());
-                            let r = check_c08_dns_system(
-                                "tool_dns_pre".to_owned(),
-                                &host,
-                                true,
-                                selected_luid.zip(selected_if_index),
-                                &win,
-                                &cx,
-                            );
-                            match r.observation {
-                                ns_model::Observation::DnsSystem { addrs, .. }
-                                    if !addrs.is_empty() =>
-                                {
-                                    addrs[0].0
-                                }
-                                _ => {
-                                    let summary = summarize_observation(&r.observation);
-                                    let _ = tx.send(ToolMessage { result: r, summary });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                }
-                            }
+                ToolKind::Mtu => match resolve_target_ip(&target_raw) {
+                    Ok(ip) => {
+                        let (r, probes) = path_mtu_probes(
+                            "tool_mtu".to_owned(),
+                            SensitiveIp(ip),
+                            selected_luid,
+                            selected_mtu,
+                            &win,
+                            &cx,
+                        );
+                        let mut lines = vec![format!(
+                            "Path MTU до {target_raw} ({ip}), MTU адаптера: {selected_mtu} байт"
+                        )];
+                        for (idx, p) in probes.iter().enumerate() {
+                            let res_lbl = if p.replied {
+                                "Прошёл"
+                            } else if p.too_big {
+                                "ICMP Too Big"
+                            } else if p.error.is_some() {
+                                "Ошибка"
+                            } else {
+                                "Потерян"
+                            };
+                            let rtt = p
+                                .rtt_ms
+                                .map(|ms| format!("{ms} мс"))
+                                .unwrap_or_else(|| "—".to_owned());
+                            lines.push(format!(
+                                "#{:<2}  {} байт (payload {})  {rtt:<8}  {res_lbl}",
+                                idx + 1,
+                                p.total_bytes,
+                                p.payload_size
+                            ));
                         }
-                    };
-                    let r = check_c18_path_mtu(
-                        "tool_mtu".to_owned(),
-                        SensitiveIp(ip),
-                        selected_luid,
-                        selected_mtu,
-                        &win,
-                        &cx,
-                    );
-                    let text = match &r.observation {
-                        ns_model::Observation::PathMtu {
-                            iface_mtu,
-                            small_ok,
-                            full_ok,
-                            max_ok,
-                            too_big,
-                            ..
-                        } => format!(
-                            "Цель: {ip} | MTU интерфейса: {iface_mtu}\nsmall_ok={small_ok:?}, full_ok={full_ok:?}, max_ok={max_ok:?}, too_big={too_big:?}"
-                        ),
-                        _ => summarize_observation(&r.observation),
-                    };
-                    (r, Some(text))
-                }
-                ToolKind::Traceroute => {
-                    let ip = match target_raw.parse::<IpAddr>() {
-                        Ok(ip) => ip,
-                        Err(_) => {
-                            let host = HostName(target_raw.clone());
-                            let r = check_c08_dns_system(
-                                "tool_dns_pre".to_owned(),
-                                &host,
-                                true,
-                                selected_luid.zip(selected_if_index),
-                                &win,
-                                &cx,
-                            );
-                            match r.observation {
-                                ns_model::Observation::DnsSystem { addrs, .. }
-                                    if !addrs.is_empty() =>
-                                {
-                                    addrs[0].0
-                                }
-                                _ => {
-                                    let summary = summarize_observation(&r.observation);
-                                    let _ = tx.send(ToolMessage { result: r, summary });
-                                    ctx_clone.request_repaint();
-                                    return;
-                                }
-                            }
-                        }
-                    };
-                    let (r, hops) = trace_route_hops(
-                        "tool_trace".to_owned(),
-                        SensitiveIp(ip),
-                        selected_luid,
-                        &win,
-                        &cx,
-                    );
-                    let mut lines =
-                        vec![format!("Трассировка до {ip} (переходов: {}):", hops.len())];
-                    for h in hops {
-                        let who = h
-                            .responder
-                            .map(|ip| ip.0.to_string())
-                            .unwrap_or_else(|| "*".to_owned());
-                        let rtt = h
-                            .rtt_ms
-                            .map(|ms| format!("{ms} мс"))
-                            .unwrap_or_else(|| "—".to_owned());
-                        let mark = if h.reached { "  [цель]" } else { "" };
-                        lines.push(format!("{:>2}. {:<39}  {rtt}{mark}", h.ttl, who));
+                        lines.push(summarize_observation(&r.observation));
+                        (
+                            r,
+                            ToolTableData::Mtu {
+                                target_ip: ip,
+                                iface_mtu: selected_mtu,
+                                probes,
+                            },
+                            Some(lines.join("\n")),
+                        )
                     }
-                    (r, Some(lines.join("\n")))
-                }
+                    Err(r) => (*r, ToolTableData::Dns, None),
+                },
+                ToolKind::Traceroute => match resolve_target_ip(&target_raw) {
+                    Ok(ip) => {
+                        let (r, hops) = trace_route_hops(
+                            "tool_trace".to_owned(),
+                            SensitiveIp(ip),
+                            selected_luid,
+                            &win,
+                            &cx,
+                        );
+                        let mut lines = vec![format!(
+                            "Трассировка до {target_raw} ({ip}), переходов: {}",
+                            hops.len()
+                        )];
+                        for h in &hops {
+                            let who = h
+                                .responder
+                                .map(|ip| ip.0.to_string())
+                                .unwrap_or_else(|| "*".to_owned());
+                            let rtt = h
+                                .rtt_ms
+                                .map(|ms| format!("{ms} мс"))
+                                .unwrap_or_else(|| "—".to_owned());
+                            let mark = if h.reached { "  [цель]" } else { "" };
+                            lines.push(format!("{:>2}. {:<39}  {rtt}{mark}", h.ttl, who));
+                        }
+                        (
+                            r,
+                            ToolTableData::Traceroute {
+                                target_ip: ip,
+                                hops,
+                            },
+                            Some(lines.join("\n")),
+                        )
+                    }
+                    Err(r) => (*r, ToolTableData::Dns, None),
+                },
             };
-            let summary =
+            if result.duration_ms == 0 {
+                result.duration_ms = started_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            }
+            let summary_text =
                 custom_summary.unwrap_or_else(|| summarize_observation(&result.observation));
-            let _ = tx.send(ToolMessage { result, summary });
+            let _ = tx.send(ToolMessage {
+                record: ToolResultRecord {
+                    kind,
+                    target_label: target_raw,
+                    result,
+                    summary_text,
+                    table,
+                },
+            });
             ctx_clone.request_repaint();
         });
     }
@@ -890,6 +1010,37 @@ impl NetSenseApp {
                 }
             }
             if let Some((doc, recording)) = finished {
+                let elapsed_ms = self.diag_started.map(|t| t.elapsed().as_millis() as u64);
+                let completed_local = ns_platform_windows::format_now_local_ru();
+                let snapshot = match self.pending_run_snapshot.take() {
+                    Some(mut snap) => {
+                        snap.duration_ms = elapsed_ms;
+                        snap.completed_local_time = completed_local;
+                        if let Some(luid) = snap.selected_adapter_luid
+                            && let Some(a) = doc.interfaces.iter().find(|a| a.luid == luid)
+                        {
+                            snap.selected_adapter_name = if a.friendly_name.is_empty() {
+                                a.description.clone()
+                            } else {
+                                a.friendly_name.clone()
+                            };
+                        }
+                        snap
+                    }
+                    None => CompletedRunSnapshot {
+                        scenario: doc.scenario,
+                        mode: doc.mode,
+                        no_external: doc
+                            .limitations
+                            .contains(&ns_model::MsgKey::LimitationNoExternal),
+                        selected_adapter_luid: None,
+                        selected_adapter_name: "Автовыбор (Windows)".to_owned(),
+                        target: doc.targets.first().map(|t| t.target_id()),
+                        duration_ms: elapsed_ms,
+                        completed_local_time: completed_local,
+                    },
+                };
+                self.last_run_snapshot = Some(snapshot);
                 self.last_report = Some(doc);
                 self.last_recording = Some(recording);
                 self.diag_rx = None;
@@ -897,7 +1048,7 @@ impl NetSenseApp {
                 self.diag_started = None;
                 self.diag_completed_stages = 5;
                 self.diag_current_stage = "Готово".to_owned();
-                self.status_toast = Some(("Диагностика завершена.".to_owned(), false));
+                self.status_toast = None;
                 any_running = false;
             }
         }
@@ -924,7 +1075,7 @@ impl NetSenseApp {
         if let Some(rx) = &self.tool_rx {
             any_running = true;
             if let Ok(msg) = rx.try_recv() {
-                self.tool_last_result = Some((msg.result, msg.summary));
+                self.tool_last_result = Some(msg.record);
                 self.tool_rx = None;
                 self.tool_cancel = None;
                 self.tool_started = None;
@@ -940,6 +1091,11 @@ impl NetSenseApp {
         if let Some(doc) = &self.last_report {
             self.preview_modal = Some(build_anonymization_preview(doc));
         }
+    }
+
+    pub fn focus_check(&mut self, check_result_id: String) {
+        self.focused_check_id = Some(check_result_id);
+        self.scroll_to_focused_check = true;
     }
 
     pub fn copy_report_txt(&mut self, ctx: &egui::Context, doc: &ReportDocument, anonymized: bool) {
