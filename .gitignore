@@ -2,3 +2,5 @@
 /dist
 *.pdb
 spike-report*.json
+.worktrees/
+.superpowers/
