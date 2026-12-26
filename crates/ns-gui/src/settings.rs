@@ -227,9 +227,13 @@ impl SettingsStore {
     }
 
     pub fn set_directory(&mut self, dir: PathBuf) -> bool {
+        let prev_path = self.path.clone();
+        let prev_read_only = self.read_only;
         self.path = dir.join("netsense.json");
         self.read_only = false;
         if !self.save() {
+            self.path = prev_path;
+            self.read_only = prev_read_only;
             return false;
         }
         if let Some(ptr) = &self.pointer_file {
@@ -474,6 +478,28 @@ mod tests {
 
         let notice = app.store.notice.as_deref().unwrap_or("");
         assert!(notice.contains("Отклонены некорректные контрольные HTTPS URL (требуется https://): http://plain.example/"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_directory_to_nonexistent_dir_rolls_back_path_and_read_only_state() {
+        let root = std::env::temp_dir().join(format!("netsense_dir_rollback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let original_path = root.join("netsense.json");
+        let mut store = SettingsStore::load_from_path(original_path.clone());
+        assert!(!store.read_only);
+
+        let missing_dir = root.join("does_not_exist").join("nested");
+        assert!(!store.set_directory(missing_dir));
+        assert_eq!(store.path, original_path);
+        assert!(!store.read_only);
+
+        let notice = store.notice.as_deref().unwrap_or("");
+        assert!(!notice.is_empty());
+        assert!(notice.contains("Не удалось записать настройки"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

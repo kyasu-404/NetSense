@@ -24,10 +24,12 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                 ui.add_space(8.0);
 
                 if let Some(notice) = &app.store.notice {
+                    let lower = notice.to_lowercase();
                     let is_warn = app.store.read_only
-                        || notice.contains("Отклонены")
-                        || notice.contains("повреждён")
-                        || notice.contains("не удалось");
+                        || lower.contains("не удалось")
+                        || lower.contains("ошибка")
+                        || lower.contains("отклонен")
+                        || lower.contains("повреждён");
                     let tone = if is_warn {
                         StatusTone::Warn
                     } else {
