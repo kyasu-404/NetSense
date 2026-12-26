@@ -50,7 +50,9 @@ jobs:
       - name: Verify static CRT linkage
         run: |
           .\target\x86_64-pc-windows-msvc\release\ns-spikes.exe crt-static --binary .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe --format txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\target\x86_64-pc-windows-msvc\release\ns-spikes.exe crt-static --binary .\target\x86_64-pc-windows-msvc\release\netsense.exe --format txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test CLI replay and adapters
         run: |
           .\target\x86_64-pc-windows-msvc\release\netsense-cli.exe replay fixtures\T01\record.json
