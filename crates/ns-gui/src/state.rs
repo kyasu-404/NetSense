@@ -462,6 +462,7 @@ impl NetSenseApp {
                 &run.results,
                 &cfg,
                 run.reach,
+                run.adapter_reach,
                 run.cancelled,
                 run.limitations,
                 run.policy_violations,

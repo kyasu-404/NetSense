@@ -5,7 +5,7 @@ use ns_model::{
 };
 
 fn eval(f: &Facts, cfg: &DiagConfig) -> ns_model::DiagnosisReport {
-    evaluate_facts(f, cfg, ReachLevel::None, false, vec![], 0)
+    evaluate_facts(f, cfg, ReachLevel::None, None, false, vec![], 0)
 }
 
 fn find(rep: &ns_model::DiagnosisReport, id: RuleId) -> Option<&ns_model::Hypothesis> {
@@ -706,4 +706,96 @@ fn h23_three_cases() {
         ..Default::default()
     };
     assert_not_active(&f_unk, &cfg, RuleId::H23);
+}
+
+#[test]
+fn selected_adapter_not_confirmed_when_http_succeeds_via_wifi_or_unconfirmed_proxy() {
+    use ns_analysis::analyze;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, MsgKey, Observation, OverallStatus, PathInfo, Scope,
+        TargetId, Timestamp, UrlValue, Via,
+    };
+
+    let url = "https://app.example.com/";
+    for (label, path_iface, via_proxy) in [
+        ("wifi_other_iface", Some(Luid(2)), false),
+        ("unconfirmed_proxy", None, true),
+    ] {
+        let mut cfg = DiagConfig::default_for(Scenario::Resource);
+        cfg.selected_adapter = Some(Luid(1));
+        cfg.target = Some(TargetSpec::parse(url).unwrap());
+        let results = vec![CheckResult {
+            id: ResultId("c11_target".into()),
+            check: CheckId::C11,
+            scope: Scope {
+                iface: None,
+                family: None,
+                target: Some(TargetId(url.into())),
+                via: if via_proxy {
+                    Via::Proxy(ns_model::ProxyId("http://proxy:8080".into()))
+                } else {
+                    Via::Direct
+                },
+            },
+            path: PathInfo {
+                iface: path_iface,
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 10,
+            timeout_ms: 8000,
+            status: CheckStatus::Ok,
+            observation: Observation::Http {
+                url: UrlValue(url.into()),
+                is_control_http: false,
+                is_control_https: false,
+                is_user_target: true,
+                via_proxy,
+                status_code: Some(200),
+                control_match: None,
+                redirect: false,
+                tls_error: TlsErrorKind::None,
+                proxy_connect: if via_proxy {
+                    ProxyConnectKind::Ok
+                } else {
+                    ProxyConnectKind::None
+                },
+                date_skew_s: None,
+                location_header: None,
+            },
+            os_error: None,
+            depends_on: vec![],
+        }];
+        let rep = analyze(
+            &results,
+            &cfg,
+            ReachLevel::Resource,
+            Some(ReachLevel::None),
+            false,
+            vec![],
+            0,
+        );
+        assert_eq!(rep.reach, ReachLevel::Resource, "{label}: host reach");
+        assert_eq!(
+            rep.adapter_reach,
+            Some(ReachLevel::None),
+            "{label}: selected adapter reach"
+        );
+        assert_ne!(
+            rep.status,
+            OverallStatus::Confirmed,
+            "{label}: must NOT confirm selected adapter"
+        );
+        assert_eq!(
+            rep.status,
+            OverallStatus::InsufficientData,
+            "{label}: expected InsufficientData"
+        );
+        assert!(
+            rep.not_checked
+                .contains(&MsgKey::LimitationSelectedAdapterNotChecked),
+            "{label}: missing LimitationSelectedAdapterNotChecked in {:?}",
+            rep.not_checked
+        );
+    }
 }

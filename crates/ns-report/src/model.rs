@@ -33,6 +33,8 @@ pub struct ReportDocument {
     pub hypotheses: Vec<Hypothesis>,
     pub status: OverallStatus,
     pub reach: ReachLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_reach: Option<ReachLevel>,
     pub not_checked: Vec<MsgKey>,
     pub limitations: Vec<MsgKey>,
     pub anonymized: bool,
@@ -68,6 +70,7 @@ impl ReportDocument {
             hypotheses: diagnosis.hypotheses,
             status: diagnosis.status,
             reach: diagnosis.reach,
+            adapter_reach: diagnosis.adapter_reach,
             not_checked: diagnosis.not_checked,
             limitations: diagnosis.limitations,
             anonymized: false,

@@ -196,6 +196,7 @@ fn canaries_never_leak_into_anonymized_report_or_recording() {
         ns_model::DiagnosisReport {
             status: ns_model::OverallStatus::InsufficientData,
             reach: ns_model::ReachLevel::Service,
+            adapter_reach: None,
             hypotheses: vec![],
             not_checked: vec![],
             limitations: vec![],
@@ -341,6 +342,7 @@ fn anonymized_recording_replays_to_same_hypotheses() {
                 &out.results,
                 &cfg,
                 out.reach,
+                out.adapter_reach,
                 out.cancelled,
                 out.limitations,
                 out.policy_violations,

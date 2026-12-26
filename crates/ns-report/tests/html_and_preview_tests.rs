@@ -149,6 +149,7 @@ fn sample_doc_with_hostile_fields() -> ReportDocument {
         DiagnosisReport {
             status: OverallStatus::InsufficientData,
             reach: ReachLevel::Service,
+            adapter_reach: None,
             hypotheses: vec![],
             not_checked: vec![],
             limitations: vec![],
@@ -228,6 +229,7 @@ fn html_is_self_contained_with_no_scripts_or_external_resources() {
             &out.results,
             &cfg,
             out.reach,
+            out.adapter_reach,
             out.cancelled,
             out.limitations,
             out.policy_violations,

@@ -768,12 +768,22 @@ fn render_html_internal(
             .iter()
             .map(|t| escape_html(&format_target(t)))
             .collect();
-        let _ = write!(
-            out,
-            "<span>Уровень доступности: {} | Цели: <span class=\"mono\">{}</span></span>",
-            escape_html(ru(reach_key(doc.reach))),
-            targets_str.join(", ")
-        );
+        if let Some(ar) = doc.adapter_reach {
+            let _ = write!(
+                out,
+                "<span>Доступность с ПК: {} | Через выбранный адаптер: {} | Цели: <span class=\"mono\">{}</span></span>",
+                escape_html(ru(reach_key(doc.reach))),
+                escape_html(ru(reach_key(ar))),
+                targets_str.join(", ")
+            );
+        } else {
+            let _ = write!(
+                out,
+                "<span>Уровень доступности: {} | Цели: <span class=\"mono\">{}</span></span>",
+                escape_html(ru(reach_key(doc.reach))),
+                targets_str.join(", ")
+            );
+        }
     }
     out.push_str("</div></header>\n");
 

@@ -448,6 +448,7 @@ pub fn evaluate_facts(
     f: &Facts,
     config: &DiagConfig,
     reach: ReachLevel,
+    adapter_reach: Option<ReachLevel>,
     selected_adapter_unverified: bool,
     initial_limitations: Vec<MsgKey>,
     policy_violations: u32,
@@ -580,7 +581,9 @@ pub fn evaluate_facts(
             limitations.push(MsgKey::LimitationProxy407NoAuth);
         }
         OverallStatus::InsufficientData
-    } else if is_confirmed(f, config, reach) && !f.has_unavailable_critical {
+    } else if is_confirmed(f, config, reach, adapter_reach, selected_adapter_unverified)
+        && !f.has_unavailable_critical
+    {
         OverallStatus::Confirmed
     } else {
         if f.has_unavailable_critical && !limitations.contains(&MsgKey::UnknownCauseNextStep) {
@@ -592,6 +595,7 @@ pub fn evaluate_facts(
     DiagnosisReport {
         status,
         reach,
+        adapter_reach,
         hypotheses,
         not_checked,
         limitations,
@@ -614,14 +618,36 @@ fn apply_blocks(spec: &RuleSpec, f: &Facts, blockers: &mut BTreeMap<RuleId, Vec<
     }
 }
 
-fn is_confirmed(f: &Facts, config: &DiagConfig, reach: ReachLevel) -> bool {
+fn is_confirmed(
+    f: &Facts,
+    config: &DiagConfig,
+    reach: ReachLevel,
+    adapter_reach: Option<ReachLevel>,
+    selected_adapter_unverified: bool,
+) -> bool {
     if let Some(tgt) = &config.target {
         let req = tgt.required_reach_level();
-        let reached_ok = reach >= req;
-        return reached_ok && !matches!(tgt, TargetSpec::UncShare { .. });
+        let effective_reach = if config.selected_adapter.is_some() {
+            adapter_reach.unwrap_or(ReachLevel::None)
+        } else {
+            reach
+        };
+        if config.selected_adapter.is_some() && selected_adapter_unverified {
+            let has_selected_confirmation = effective_reach >= req
+                && (f.tgt_http_status.is_some()
+                    || f.tgt_tcp_ok == Tri::True
+                    || f.web_ok == Tri::True);
+            if !has_selected_confirmation {
+                return false;
+            }
+        }
+        return effective_reach >= req && !matches!(tgt, TargetSpec::UncShare { .. });
     }
     match config.scenario {
         Scenario::Internet | Scenario::Vpn => {
+            if config.selected_adapter.is_some() && selected_adapter_unverified {
+                return false;
+            }
             let route_ok = f.route_found == Tri::True;
             let dns_or_proxy = f.sys_ok_count >= 1 || f.proxy_path_ok == Tri::True;
             let web_ok = f.web_ok == Tri::True;
@@ -642,6 +668,7 @@ pub fn analyze(
     results: &[CheckResult],
     config: &DiagConfig,
     reach: ReachLevel,
+    adapter_reach: Option<ReachLevel>,
     cancelled: bool,
     limitations: Vec<MsgKey>,
     policy_violations: u32,
@@ -651,6 +678,7 @@ pub fn analyze(
         &facts,
         config,
         reach,
+        adapter_reach,
         unverified,
         limitations,
         policy_violations,

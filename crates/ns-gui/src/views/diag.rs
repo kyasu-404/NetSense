@@ -511,13 +511,19 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette, frame: Option<&ef
                                     .map(|t| t.target_id())
                                     .collect::<Vec<_>>()
                                     .join(", ");
-                                ui.label(
-                                    RichText::new(format!(
+                                let reach_text = if let Some(ar) = doc.adapter_reach {
+                                    format!(
+                                        "·  Доступность с ПК: {} | Через выбранный адаптер: {}  ·  Цели: {targets}",
+                                        reach_ru(doc.reach),
+                                        reach_ru(ar)
+                                    )
+                                } else {
+                                    format!(
                                         "·  Уровень доступности: {}  ·  Цели: {targets}",
                                         reach_ru(doc.reach)
-                                    ))
-                                    .color(pal.ink),
-                                );
+                                    )
+                                };
+                                ui.label(RichText::new(reach_text).color(pal.ink));
                             }
                         });
                         ui.label(

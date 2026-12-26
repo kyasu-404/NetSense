@@ -4,4 +4,4 @@ pub mod checks;
 pub mod reach;
 
 pub use checks::*;
-pub use reach::compute_reach_level;
+pub use reach::{ReachLevels, compute_reach_level, compute_reach_levels};

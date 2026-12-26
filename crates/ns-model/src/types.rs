@@ -627,6 +627,8 @@ pub enum OverallStatus {
 pub struct DiagnosisReport {
     pub status: OverallStatus,
     pub reach: ReachLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_reach: Option<ReachLevel>,
     pub hypotheses: Vec<Hypothesis>,
     pub not_checked: Vec<MsgKey>,
     pub limitations: Vec<MsgKey>,

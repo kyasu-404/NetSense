@@ -10,7 +10,7 @@ use ns_checks::{
     check_c05_neighbor, check_c06_icmp, check_c07_pac_resolve, check_c07_proxy_config,
     check_c08_dns_system, check_c09_dns_direct, check_c10_tcp, check_c11_http, check_c12_ncsi,
     check_c13_clock_skew, check_c16_events, check_c17_counters_delta, check_c18_path_mtu,
-    check_c19_trace, complete_c20_domain_controller, compute_reach_level, default_control_ipv4,
+    check_c19_trace, complete_c20_domain_controller, compute_reach_levels, default_control_ipv4,
     default_control_ipv6, filter_real_adapters,
 };
 use ns_model::{
@@ -39,6 +39,7 @@ pub struct RunnerOptions {
 pub struct RunOutput {
     pub results: Vec<CheckResult>,
     pub reach: ReachLevel,
+    pub adapter_reach: Option<ReachLevel>,
     pub limitations: Vec<MsgKey>,
     pub cancelled: bool,
     pub policy_violations: u32,
@@ -233,6 +234,7 @@ where
         return RunOutput {
             results,
             reach: ReachLevel::None,
+            adapter_reach: config.selected_adapter.map(|_| ReachLevel::None),
             limitations,
             cancelled: true,
             policy_violations: policy.blocked_calls().len() as u32,
@@ -263,6 +265,7 @@ where
             return RunOutput {
                 results,
                 reach: ReachLevel::None,
+                adapter_reach: config.selected_adapter.map(|_| ReachLevel::None),
                 limitations,
                 cancelled: cancel.is_cancelled() || platform.replay_cancelled(),
                 policy_violations: policy.blocked_calls().len() as u32,
@@ -384,10 +387,11 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let reach = compute_reach_level(&results, config.target.as_ref());
+        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
-            reach,
+            reach: levels.host,
+            adapter_reach: levels.selected_adapter,
             limitations,
             cancelled: true,
             policy_violations: policy.blocked_calls().len() as u32,
@@ -428,7 +432,23 @@ where
                 *gw,
                 &inv,
             ));
-            let src_ip = a.addresses.first().map(|e| e.addr);
+            let src_ip = match gw.0 {
+                IpAddr::V4(_) => a
+                    .addresses
+                    .iter()
+                    .find(|e| e.addr.0.is_ipv4())
+                    .map(|e| e.addr),
+                IpAddr::V6(gw_v6) if gw_v6.is_unicast_link_local() => a
+                    .addresses
+                    .iter()
+                    .find(|e| matches!(e.addr.0, IpAddr::V6(v6) if v6.is_unicast_link_local()))
+                    .map(|e| e.addr),
+                IpAddr::V6(_) => a
+                    .addresses
+                    .iter()
+                    .find(|e| matches!(e.addr.0, IpAddr::V6(v6) if !v6.is_unicast_link_local()))
+                    .map(|e| e.addr),
+            };
             let icmp_res = run_guarded(format!("c06_{}_{gi}", a.luid.0), CheckId::C06, || {
                 check_c06_icmp(
                     format!("c06_{}_{gi}", a.luid.0),
@@ -474,10 +494,11 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let reach = compute_reach_level(&results, config.target.as_ref());
+        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
-            reach,
+            reach: levels.host,
+            adapter_reach: levels.selected_adapter,
             limitations,
             cancelled: true,
             policy_violations: policy.blocked_calls().len() as u32,
@@ -634,10 +655,11 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let reach = compute_reach_level(&results, config.target.as_ref());
+        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
-            reach,
+            reach: levels.host,
+            adapter_reach: levels.selected_adapter,
             limitations,
             cancelled: true,
             policy_violations: policy.blocked_calls().len() as u32,
@@ -769,10 +791,11 @@ where
     });
 
     if is_cancelled_now(&results) {
-        let reach = compute_reach_level(&results, config.target.as_ref());
+        let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
         return RunOutput {
             results,
-            reach,
+            reach: levels.host,
+            adapter_reach: levels.selected_adapter,
             limitations,
             cancelled: true,
             policy_violations: policy.blocked_calls().len() as u32,
@@ -1166,10 +1189,11 @@ where
     });
 
     // В режиме replay отмечаем наличие незаписанных вызовов явным ограничением (сами они уже имеют статус Unavailable).
-    let reach = compute_reach_level(&results, config.target.as_ref());
+    let levels = compute_reach_levels(&results, config.target.as_ref(), config.selected_adapter);
     RunOutput {
         results,
-        reach,
+        reach: levels.host,
+        adapter_reach: levels.selected_adapter,
         limitations,
         cancelled: cancel.is_cancelled() || platform.replay_cancelled(),
         policy_violations: policy.blocked_calls().len() as u32,

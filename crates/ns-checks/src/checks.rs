@@ -365,7 +365,7 @@ pub fn check_c06_icmp(
     let mut sent = 0u32;
     let mut received = 0u32;
     let mut rtt_sum = 0u64;
-    let mut path_iface = iface;
+    let mut path_iface = None;
     let mut last_err = None;
 
     for attempt in 0..count {
@@ -785,7 +785,7 @@ pub fn check_c10_tcp(
                 check: CheckId::C10,
                 scope,
                 path: PathInfo {
-                    iface: out.path_iface.or(iface),
+                    iface: out.path_iface,
                     local: out.local_ip,
                     remote: Some(target),
                     next_hop: None,
@@ -850,6 +850,21 @@ pub fn check_c11_http(
         target: Some(TargetId(url.0.clone())),
         via,
     };
+    if is_control_https && !url.0.to_ascii_lowercase().starts_with("https://") {
+        return CheckResult {
+            id: ResultId(id),
+            check: CheckId::C11,
+            scope,
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 8000,
+            status: CheckStatus::Unavailable,
+            observation: Observation::None,
+            os_error: Some(OsError::invalid_param("control_https_requires_https_scheme")),
+            depends_on: vec![],
+        };
+    }
     let req = HttpRequest {
         url: url.clone(),
         via_proxy: proxy_url.cloned(),
@@ -1704,4 +1719,133 @@ pub fn default_control_ipv4() -> IpAddr {
 
 pub fn default_control_ipv6() -> IpAddr {
     IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use ns_platform::{
+        CancellationToken, DnsOutcome, HttpOutcome, IcmpReply, ProxyChoice, ProxyConfig, Route,
+        TcpOutcome,
+    };
+
+    use super::*;
+
+    struct HonestNonePathPlatform {
+        http_called: AtomicBool,
+    }
+
+    impl Platform for HonestNonePathPlatform {
+        fn inventory(&self, _cx: &OpCtx) -> Result<Inventory, OsError> {
+            unimplemented!()
+        }
+        fn best_route(
+            &self,
+            _dst: IpAddr,
+            _iface: Option<Luid>,
+            _cx: &OpCtx,
+        ) -> Result<Route, OsError> {
+            unimplemented!()
+        }
+        fn proxy_config(&self, _cx: &OpCtx) -> Result<ProxyConfig, OsError> {
+            unimplemented!()
+        }
+        fn proxy_for_url(&self, _url: &UrlValue, _cx: &OpCtx) -> Result<ProxyChoice, OsError> {
+            unimplemented!()
+        }
+        fn icmp_echo(&self, _req: IcmpRequest, _cx: &OpCtx) -> Result<IcmpReply, OsError> {
+            Ok(IcmpReply {
+                replied: true,
+                too_big: false,
+                rtt_ms: Some(5),
+                responder: Some(SensitiveIp("192.168.1.1".parse().unwrap())),
+                path_iface: None,
+            })
+        }
+        fn tcp_connect(&self, _req: TcpRequest, _cx: &OpCtx) -> Result<TcpOutcome, OsError> {
+            Ok(TcpOutcome {
+                outcome: TcpResultKind::Ok,
+                rtt_ms: Some(12),
+                path_iface: None,
+                local_ip: None,
+            })
+        }
+        fn dns_query(&self, _req: DnsRequest, _cx: &OpCtx) -> Result<DnsOutcome, OsError> {
+            unimplemented!()
+        }
+        fn http_get(&self, _req: HttpRequest, _cx: &OpCtx) -> Result<HttpOutcome, OsError> {
+            self.http_called.store(true, Ordering::SeqCst);
+            Ok(HttpOutcome {
+                status_code: Some(200),
+                body: Some("ok".to_owned()),
+                redirect: false,
+                location_header: None,
+                date_skew_s: None,
+                tls_error: TlsErrorKind::None,
+                proxy_connect: ns_model::ProxyConnectKind::None,
+                path_iface: None,
+                local_ip: None,
+                remote_ip: None,
+            })
+        }
+        fn system_info(&self, _what: SystemQuery, _cx: &OpCtx) -> Result<SystemData, OsError> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn c06_and_c10_do_not_fabricate_path_iface_when_platform_returns_none() {
+        let plat = HonestNonePathPlatform {
+            http_called: AtomicBool::new(false),
+        };
+        let cx = OpCtx::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let target = SensitiveIp("192.168.1.1".parse().unwrap());
+
+        let icmp_res = check_c06_icmp("c06_t".into(), target, Some(Luid(1)), None, 1, &plat, &cx);
+        assert_eq!(icmp_res.path.iface, None);
+
+        let tcp_res = check_c10_tcp(
+            "c10_t".into(),
+            target,
+            443,
+            Some(Luid(1)),
+            false,
+            true,
+            false,
+            TargetId("192.168.1.1:443".into()),
+            &plat,
+            &cx,
+        );
+        assert_eq!(tcp_res.path.iface, None);
+    }
+
+    #[test]
+    fn c11_control_https_rejects_plain_http_scheme() {
+        let plat = HonestNonePathPlatform {
+            http_called: AtomicBool::new(false),
+        };
+        let cx = OpCtx::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let url = UrlValue("http://ya.ru/".to_owned());
+
+        let res = check_c11_http(
+            "c11_bad".into(),
+            &url,
+            None,
+            false,
+            true,
+            false,
+            None,
+            &plat,
+            &cx,
+        );
+        assert_eq!(res.status, CheckStatus::Unavailable);
+        assert_eq!(res.observation, Observation::None);
+        assert_eq!(
+            res.os_error.as_ref().map(|e| e.kind),
+            Some(OsErrorKind::InvalidParam)
+        );
+        assert!(!plat.http_called.load(Ordering::SeqCst));
+    }
 }

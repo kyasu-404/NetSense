@@ -542,7 +542,7 @@ pub fn extract_facts(
                 date_skew_s,
                 ..
             } => {
-                let on_path = matches_iface(sel_luid, r) || *via_proxy;
+                let on_path = matches_iface(sel_luid, r);
                 if on_path {
                     if *via_proxy {
                         f.proxy_applies = Tri::True;
@@ -601,6 +601,8 @@ pub fn extract_facts(
                         }
                     }
                     f.evidence_ids.push(r.id.clone());
+                } else if sel_luid.is_some() {
+                    selected_adapter_unverified = true;
                 }
             }
             Observation::Ncsi { iface, internet } => {

@@ -38,10 +38,18 @@ pub fn render_txt(doc: &ReportDocument, technical: bool) -> String {
     if !doc.targets.is_empty() {
         let targets: Vec<String> = doc.targets.iter().map(|t| t.target_id()).collect();
         s.push_str(&format!("Цели: {}\n", targets.join(", ")));
-        s.push_str(&format!(
-            "Уровень доступности: {}\n",
-            ru(reach_key(doc.reach))
-        ));
+        if let Some(ar) = doc.adapter_reach {
+            s.push_str(&format!(
+                "Доступность с ПК: {} | Через выбранный адаптер: {}\n",
+                ru(reach_key(doc.reach)),
+                ru(reach_key(ar))
+            ));
+        } else {
+            s.push_str(&format!(
+                "Уровень доступности: {}\n",
+                ru(reach_key(doc.reach))
+            ));
+        }
     }
 
     let active: Vec<_> = doc
