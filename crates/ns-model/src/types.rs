@@ -468,6 +468,8 @@ pub enum Observation {
         pac_url: Option<UrlValue>,
         proxy: Option<HostName>,
         proxy_port: Option<u16>,
+        #[serde(default)]
+        proxy_bypass: Vec<String>,
         winhttp_proxy: Option<HostName>,
         proxy_required: bool,
     },

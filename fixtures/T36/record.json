@@ -39,6 +39,7 @@
     }
   },
   "cancelled_at_start": false,
+  "cancelled": false,
   "entries": [
     {
       "key": {
@@ -178,6 +179,90 @@
           "addrs": [
             "93.184.216.34"
           ],
+          "path_iface": null
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=Aaaa,server=,bypass=true",
+        "iface": 4,
+        "family": null,
+        "target": "example.com",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": 4
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=Aaaa,server=,bypass=true",
+        "iface": 4,
+        "family": null,
+        "target": "www.msftconnecttest.com",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": 4
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=Aaaa,server=,bypass=true",
+        "iface": 4,
+        "family": null,
+        "target": "ya.ru",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "timeout",
+          "rcode": 2,
+          "addrs": [],
+          "path_iface": 4
+        }
+      }
+    },
+    {
+      "key": {
+        "op": "dns_query",
+        "params": "type=Aaaa,server=8.8.8.8,bypass=true",
+        "iface": null,
+        "family": "v4",
+        "target": "www.msftconnecttest.com",
+        "via": "direct",
+        "attempt": 0
+      },
+      "duration_ms": 1,
+      "value": {
+        "kind": "dns_outcome",
+        "payload": {
+          "outcome": "resolved",
+          "rcode": 0,
+          "addrs": [],
           "path_iface": null
         }
       }
@@ -347,6 +432,9 @@
             {
               "luid": 4,
               "if_index": 4,
+              "friendly_name": "",
+              "description": "",
+              "if_type": 6,
               "kind": "physical",
               "is_tunnel": false,
               "is_ndis_filter": false,
@@ -354,7 +442,10 @@
               "oper_up": true,
               "media_up": true,
               "dhcp_on": true,
+              "dhcp_server": null,
               "lease_valid": true,
+              "ipv4_metric": null,
+              "ipv6_metric": null,
               "mac": null,
               "mtu": 1500,
               "link_speed_bps": 1000000000,
@@ -378,6 +469,9 @@
             {
               "luid": 7,
               "if_index": 7,
+              "friendly_name": "",
+              "description": "",
+              "if_type": 6,
               "kind": "vpn",
               "is_tunnel": true,
               "is_ndis_filter": false,
@@ -385,7 +479,10 @@
               "oper_up": true,
               "media_up": true,
               "dhcp_on": false,
+              "dhcp_server": null,
               "lease_valid": null,
+              "ipv4_metric": null,
+              "ipv6_metric": null,
               "mac": null,
               "mtu": 1500,
               "link_speed_bps": 1000000000,
@@ -458,7 +555,8 @@
           "data": "device_states",
           "disabled_count": 0,
           "faulty_count": 0,
-          "problem_codes": []
+          "problem_codes": [],
+          "devices": []
         }
       }
     },

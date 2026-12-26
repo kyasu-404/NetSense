@@ -360,12 +360,18 @@ fn summarize_observation(obs: &Observation) -> String {
             pac_url,
             proxy,
             proxy_port,
+            proxy_bypass,
             winhttp_proxy,
             proxy_required,
         } => format!(
-            "auto_detect={auto_detect}, required={proxy_required}, pac={}, proxy={}, port={proxy_port:?}, winhttp={}",
+            "auto_detect={auto_detect}, required={proxy_required}, pac={}, proxy={}, port={proxy_port:?}, bypass={}, winhttp={}",
             pac_url.as_ref().map(|u| u.0.as_str()).unwrap_or("—"),
             proxy.as_ref().map(|h| h.0.as_str()).unwrap_or("—"),
+            if proxy_bypass.is_empty() {
+                "—".to_owned()
+            } else {
+                proxy_bypass.join(";")
+            },
             winhttp_proxy.as_ref().map(|h| h.0.as_str()).unwrap_or("—")
         ),
         Observation::ProxyResolution {

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
@@ -310,7 +311,6 @@ where
 
     // C04 — лучший маршрут к цели или к контрольной цели.
     let target_ip_literal = config.target.as_ref().and_then(|t| t.host_ip());
-    let mut primary_route_res: Option<CheckResult> = None;
     let route_dst = if let Some(ip) = target_ip_literal {
         Some((ip, config.target.as_ref().map(|t| TargetId(t.target_id()))))
     } else if ext_allowed {
@@ -339,7 +339,6 @@ where
                 &p0_cx,
             )
         });
-        primary_route_res = Some(r.clone());
         results.push(r);
     }
 
@@ -347,23 +346,24 @@ where
     let proxy_cfg_res = run_guarded("c07_cfg".into(), CheckId::C07, || {
         check_c07_proxy_config("c07_cfg".into(), platform, &p0_cx)
     });
-    let (proxy_has_pac, proxy_static_url, proxy_required) = match &proxy_cfg_res.observation {
+    let (proxy_has_pac, proxy_static_url, proxy_bypass) = match &proxy_cfg_res.observation {
         Observation::ProxyConfig {
             auto_detect,
             pac_url,
             proxy,
             proxy_port,
+            proxy_bypass,
             winhttp_proxy,
-            proxy_required,
+            ..
         } => {
             let has_pac = *auto_detect || pac_url.is_some();
             let static_url = proxy
                 .as_ref()
                 .or(winhttp_proxy.as_ref())
                 .map(|h| UrlValue(format!("http://{}:{}", h.0, proxy_port.unwrap_or(8080))));
-            (has_pac, static_url, *proxy_required)
+            (has_pac, static_url, proxy_bypass.clone())
         }
-        _ => (false, None, false),
+        _ => (false, None, Vec::new()),
     };
     results.push(proxy_cfg_res);
 
@@ -505,10 +505,11 @@ where
         };
     }
 
-    // --- P2: C08 (системный DNS) и C10 (TCP connect) ---
-    let p2_cx = phase_ctx(budgets.p2_ms, total_deadline, &cancel);
+    // --- P2: C08 (системный DNS) и C10 (TCP connect) с раздельными бюджетами ---
+    let p2_dns_cx = phase_ctx(budgets.p2_ms, total_deadline, &cancel);
+    let p2_tcp_cx = phase_ctx(budgets.p2_ms, total_deadline, &cancel);
     let mut dns_failed = false;
-    let mut target_resolved_ip: Option<IpAddr> = target_ip_literal;
+    let mut target_resolved_ips: Vec<IpAddr> = target_ip_literal.into_iter().collect();
 
     let mut dns_tasks: Vec<(String, HostName, bool)> = Vec::new();
     if let Some(tgt) = &config.target
@@ -529,48 +530,11 @@ where
         shuffle_deterministic(&mut dns_tasks, seed ^ 0xA5A5_5A5A);
     }
 
-    for (id, name, is_target) in dns_tasks {
-        let r = run_guarded(id.clone(), CheckId::C08, || {
-            check_c08_dns_system(id, &name, is_target, selected_iface_pair, platform, &p2_cx)
-        });
-        if let Observation::DnsSystem { outcome, addrs, .. } = &r.observation {
-            if is_target && *outcome == DnsOutcomeKind::Resolved {
-                target_resolved_ip = addrs.first().map(|ip| ip.0);
-            }
-            if !is_target && !matches!(outcome, DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain)
-            {
-                dns_failed = true;
-            }
-            if is_target && !matches!(outcome, DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain)
-            {
-                dns_failed = true;
-            }
-        }
-        results.push(r);
-    }
-
-    // Если цель была именем и успешно разрешилась, запросим маршрут к разрешённому IP (если ещё не было c04_primary).
-    if primary_route_res.is_none()
-        && let Some(ip) = target_resolved_ip
-    {
-        let r = run_guarded("c04_target".into(), CheckId::C04, || {
-            check_c04_best_route(
-                "c04_target".into(),
-                ip,
-                config.selected_adapter,
-                config.target.as_ref().map(|t| TargetId(t.target_id())),
-                platform,
-                &p2_cx,
-            )
-        });
-        results.push(r);
-    }
-
-    // TCP задачи (3 контрольных IPv4 + цель пользователя, если задана).
-    let mut tcp_tasks: Vec<(String, SensitiveIp, u16, bool, bool, bool, TargetId)> = Vec::new();
+    // Независимые числовые TCP-пробы (контрольные IPv4 + числовая цель пользователя).
+    let mut ip_tcp_tasks: Vec<(String, SensitiveIp, u16, bool, bool, bool, TargetId)> = Vec::new();
     if ext_allowed {
         for (i, ip) in config.ipv4_targets.iter().enumerate() {
-            tcp_tasks.push((
+            ip_tcp_tasks.push((
                 format!("c10_v4_{i}"),
                 *ip,
                 443,
@@ -581,14 +545,14 @@ where
             ));
         }
     }
-    if let (Some(tgt), Some(ip)) = (&config.target, target_resolved_ip) {
+    if let (Some(tgt), Some(ip)) = (&config.target, target_ip_literal) {
         let port = match tgt {
             TargetSpec::Host { .. } => 443,
             TargetSpec::HostPort { port, .. } | TargetSpec::Url { port, .. } => *port,
             TargetSpec::UncShare { .. } => 445,
         };
         let is_unc = matches!(tgt, TargetSpec::UncShare { .. });
-        tcp_tasks.push((
+        ip_tcp_tasks.push((
             "c10_target".into(),
             SensitiveIp(ip),
             port,
@@ -599,32 +563,120 @@ where
         ));
     }
     if let Some(seed) = opts.shuffle_seed {
-        shuffle_deterministic(&mut tcp_tasks, seed ^ 0x5A5A_A5A5);
+        shuffle_deterministic(&mut ip_tcp_tasks, seed ^ 0x5A5A_A5A5);
+    }
+
+    let run_dns_batch = || {
+        run_parallel_bounded(dns_tasks, 8, is_replay, |(id, name, is_target)| {
+            run_guarded(id.clone(), CheckId::C08, || {
+                check_c08_dns_system(
+                    id,
+                    &name,
+                    is_target,
+                    selected_iface_pair,
+                    platform,
+                    &p2_dns_cx,
+                )
+            })
+        })
+    };
+    let run_ip_tcp_batch = || {
+        run_parallel_bounded(
+            ip_tcp_tasks,
+            8,
+            is_replay,
+            |(id, ip, port, is_ctrl, is_user, is_unc, tid)| {
+                run_guarded(id.clone(), CheckId::C10, || {
+                    check_c10_tcp(
+                        id,
+                        ip,
+                        port,
+                        config.selected_adapter,
+                        is_ctrl,
+                        is_user,
+                        is_unc,
+                        tid,
+                        platform,
+                        &p2_tcp_cx,
+                    )
+                })
+            },
+        )
+    };
+
+    let (dns_results, ip_tcp_results) = if is_replay {
+        (run_dns_batch(), run_ip_tcp_batch())
+    } else {
+        std::thread::scope(|s| {
+            let h_dns = s.spawn(run_dns_batch);
+            let h_tcp = s.spawn(run_ip_tcp_batch);
+            let r_dns = h_dns.join().unwrap_or_default();
+            let r_tcp = h_tcp.join().unwrap_or_default();
+            (r_dns, r_tcp)
+        })
+    };
+
+    for r in dns_results {
+        if let Observation::DnsSystem {
+            is_target,
+            outcome,
+            addrs,
+            ..
+        } = &r.observation
+        {
+            if *is_target && *outcome == DnsOutcomeKind::Resolved {
+                let mut v4s = Vec::new();
+                let mut v6s = Vec::new();
+                for ip in addrs {
+                    match ip.0 {
+                        IpAddr::V4(_) if v4s.len() < 2 && !v4s.contains(&ip.0) => v4s.push(ip.0),
+                        IpAddr::V6(_) if v6s.len() < 2 && !v6s.contains(&ip.0) => v6s.push(ip.0),
+                        _ => {}
+                    }
+                }
+                target_resolved_ips = v4s;
+                target_resolved_ips.extend(v6s);
+            }
+            if !matches!(outcome, DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain) {
+                dns_failed = true;
+            }
+        }
+        results.push(r);
+    }
+
+    // Отдельный маршрут к цели для доменных имён (независимо от того, запускался ли c04_primary).
+    if let Some(tgt) = &config.target
+        && !tgt.is_ip_literal()
+        && !target_resolved_ips.is_empty()
+    {
+        let target_route_cx = phase_ctx(budgets.p2_ms, total_deadline, &cancel);
+        let tid = TargetId(tgt.target_id());
+        let first_v4 = target_resolved_ips.iter().copied().find(|ip| ip.is_ipv4());
+        let first_v6 = target_resolved_ips.iter().copied().find(|ip| ip.is_ipv6());
+        let route_ips: Vec<IpAddr> = [first_v4, first_v6].into_iter().flatten().collect();
+        for (i, ip) in route_ips.into_iter().enumerate() {
+            let id = if i == 0 {
+                "c04_target".to_owned()
+            } else {
+                "c04_target_alt".to_owned()
+            };
+            let tid_c = tid.clone();
+            let r = run_guarded(id.clone(), CheckId::C04, || {
+                check_c04_best_route(
+                    id,
+                    ip,
+                    config.selected_adapter,
+                    Some(tid_c),
+                    platform,
+                    &target_route_cx,
+                )
+            });
+            results.push(r);
+        }
     }
 
     let mut direct_tcp_failed = false;
-    let tcp_results = run_parallel_bounded(
-        tcp_tasks,
-        8,
-        is_replay,
-        |(id, ip, port, is_ctrl, is_user, is_unc, tid)| {
-            run_guarded(id.clone(), CheckId::C10, || {
-                check_c10_tcp(
-                    id,
-                    ip,
-                    port,
-                    config.selected_adapter,
-                    is_ctrl,
-                    is_user,
-                    is_unc,
-                    tid,
-                    platform,
-                    &p2_cx,
-                )
-            })
-        },
-    );
-    for r in tcp_results {
+    let mut record_tcp_result = |r: CheckResult| {
         if matches!(
             r.observation,
             Observation::Tcp {
@@ -646,7 +698,91 @@ where
             limitations.push(MsgKey::LimitationUncShareOnly445);
         }
         results.push(r);
+    };
+
+    for r in ip_tcp_results {
+        record_tcp_result(r);
     }
+
+    // TCP до доменной цели: свежий бюджет, до 2 адресов каждого семейства (fallback на второй адрес при отказе первого).
+    if let Some(tgt) = &config.target
+        && !tgt.is_ip_literal()
+        && !target_resolved_ips.is_empty()
+    {
+        let target_tcp_cx = phase_ctx(budgets.p2_ms, total_deadline, &cancel);
+        let port = match tgt {
+            TargetSpec::Host { .. } => 443,
+            TargetSpec::HostPort { port, .. } | TargetSpec::Url { port, .. } => *port,
+            TargetSpec::UncShare { .. } => 445,
+        };
+        let is_unc = matches!(tgt, TargetSpec::UncShare { .. });
+        let tid = TargetId(tgt.target_id());
+
+        let v4_ips: Vec<IpAddr> = target_resolved_ips
+            .iter()
+            .copied()
+            .filter(|ip| ip.is_ipv4())
+            .collect();
+        let v6_ips: Vec<IpAddr> = target_resolved_ips
+            .iter()
+            .copied()
+            .filter(|ip| ip.is_ipv6())
+            .collect();
+        let mut family_groups: Vec<Vec<IpAddr>> = Vec::new();
+        if !v4_ips.is_empty() {
+            family_groups.push(v4_ips);
+        }
+        if !v6_ips.is_empty() {
+            family_groups.push(v6_ips);
+        }
+
+        let family_results = run_parallel_bounded(family_groups, 2, is_replay, |ips| {
+            let mut out = Vec::new();
+            for ip in ips {
+                let tid_c = tid.clone();
+                let r = run_guarded("c10_target".into(), CheckId::C10, || {
+                    check_c10_tcp(
+                        "c10_target".into(),
+                        SensitiveIp(ip),
+                        port,
+                        config.selected_adapter,
+                        false,
+                        true,
+                        is_unc,
+                        tid_c,
+                        platform,
+                        &target_tcp_cx,
+                    )
+                });
+                let ok = matches!(
+                    r.observation,
+                    Observation::Tcp {
+                        outcome: TcpResultKind::Ok,
+                        ..
+                    }
+                );
+                out.push(r);
+                if ok {
+                    break;
+                }
+            }
+            out
+        });
+
+        let mut emit_idx = 0usize;
+        for group in family_results {
+            for mut r in group {
+                r.id = ResultId(if emit_idx == 0 {
+                    "c10_target".to_owned()
+                } else {
+                    format!("c10_target_{emit_idx}")
+                });
+                emit_idx += 1;
+                record_tcp_result(r);
+            }
+        }
+    }
+    let target_resolved_ip: Option<IpAddr> = target_resolved_ips.first().copied();
 
     on_progress(PhaseProgress {
         phase: "P2",
@@ -668,39 +804,6 @@ where
 
     // --- P3: PAC, C11 HTTP(S), C12 NCSI, C13 расхождение времени ---
     let p3_cx = phase_ctx(budgets.p3_ms, total_deadline, &cancel);
-    let mut resolved_proxy_url = proxy_static_url;
-    let probe_url = match &config.target {
-        Some(TargetSpec::Url { raw, .. }) => raw.clone(),
-        _ => control_http_url.clone(),
-    };
-
-    if proxy_has_pac {
-        let pac_res = run_guarded("c07_pac".into(), CheckId::C07, || {
-            check_c07_pac_resolve(
-                "c07_pac".into(),
-                &probe_url,
-                config.no_external,
-                platform,
-                &p3_cx,
-            )
-        });
-        if let Observation::ProxyResolution {
-            applies: true,
-            proxy_url: Some(p),
-            ..
-        } = &pac_res.observation
-        {
-            resolved_proxy_url = Some(p.clone());
-        }
-        results.push(pac_res);
-    }
-
-    let active_proxy_for_http = if proxy_required || resolved_proxy_url.is_some() {
-        resolved_proxy_url.as_ref()
-    } else {
-        None
-    };
-
     let mut http_tasks: Vec<(String, UrlValue, bool, bool, bool, Option<String>)> = Vec::new();
     if ext_allowed {
         http_tasks.push((
@@ -726,16 +829,93 @@ where
         http_tasks.push(("c11_target".into(), raw.clone(), false, false, true, None));
     }
 
+    let mut proxy_by_url: BTreeMap<String, Option<UrlValue>> = BTreeMap::new();
+    let mut pac_direct_urls: BTreeSet<String> = BTreeSet::new();
+    let static_proxy_for = |u: &UrlValue| -> Option<UrlValue> {
+        proxy_static_url
+            .as_ref()
+            .filter(|_| !ns_platform::proxy_bypass_matches(&u.0, &proxy_bypass))
+            .cloned()
+    };
+
+    if proxy_has_pac {
+        let mut unique_urls: Vec<UrlValue> = Vec::new();
+        for (_, u, _, _, _, _) in &http_tasks {
+            if !unique_urls.contains(u) {
+                unique_urls.push(u.clone());
+            }
+        }
+        if unique_urls.is_empty() {
+            let pac_res = run_guarded("c07_pac".into(), CheckId::C07, || {
+                check_c07_pac_resolve(
+                    "c07_pac".into(),
+                    &control_http_url,
+                    config.no_external,
+                    platform,
+                    &p3_cx,
+                )
+            });
+            results.push(pac_res);
+        } else {
+            let pac_tasks: Vec<(String, UrlValue)> = unique_urls
+                .into_iter()
+                .enumerate()
+                .map(|(i, u)| {
+                    let id = if i == 0 {
+                        "c07_pac".into()
+                    } else {
+                        format!("c07_pac_{i}")
+                    };
+                    (id, u)
+                })
+                .collect();
+            let pac_results = run_parallel_bounded(pac_tasks, 8, is_replay, |(id, u)| {
+                let r = run_guarded(id.clone(), CheckId::C07, || {
+                    check_c07_pac_resolve(id, &u, config.no_external, platform, &p3_cx)
+                });
+                (u, r)
+            });
+            for (u, pac_res) in pac_results {
+                let chosen = match &pac_res.observation {
+                    Observation::ProxyResolution {
+                        applies: true,
+                        proxy_url: Some(p),
+                        ..
+                    } => Some(p.clone()),
+                    Observation::ProxyResolution {
+                        applies: false,
+                        pac_error: false,
+                        skipped_no_external: false,
+                        ..
+                    } => {
+                        pac_direct_urls.insert(u.0.clone());
+                        None
+                    }
+                    _ => static_proxy_for(&u),
+                };
+                proxy_by_url.insert(u.0, chosen);
+                results.push(pac_res);
+            }
+        }
+    } else {
+        for (_, u, _, _, _, _) in &http_tasks {
+            proxy_by_url
+                .entry(u.0.clone())
+                .or_insert_with(|| static_proxy_for(u));
+        }
+    }
+
     let http_results = run_parallel_bounded(
         http_tasks,
         8,
         is_replay,
         |(id, u, is_ch, is_cs, is_user, exp)| {
+            let p_for_url = proxy_by_url.get(&u.0).and_then(|o| o.as_ref());
             run_guarded(id.clone(), CheckId::C11, || {
                 check_c11_http(
                     id,
                     &u,
-                    active_proxy_for_http,
+                    p_for_url,
                     is_ch,
                     is_cs,
                     is_user,
@@ -850,10 +1030,18 @@ where
     }
 
     // Если прямой TCP отказал и настроен прокси (и мы ещё не пробовали его), проверим контрольный URL через прокси.
+    let control_http_proxy = proxy_by_url
+        .get(&control_http_url.0)
+        .and_then(|o| o.as_ref());
+    let control_fallback_proxy = if pac_direct_urls.contains(&control_http_url.0) {
+        None
+    } else {
+        static_proxy_for(&control_http_url)
+    };
     if direct_tcp_failed
         && ext_allowed
-        && active_proxy_for_http.is_none()
-        && let Some(proxy_url) = resolved_proxy_url.as_ref()
+        && control_http_proxy.is_none()
+        && let Some(proxy_url) = control_fallback_proxy.as_ref()
     {
         let r = run_guarded("c11_retry_proxy".into(), CheckId::C11, || {
             check_c11_http(
@@ -904,11 +1092,43 @@ where
             }
             if !is_cancelled_now(&results) {
                 let v6_http_cx = phase_ctx(8_000, total_deadline, &cancel);
+                let v6_url = &config.control_ipv6_http_url;
+                let v6_proxy = if let Some(existing) = proxy_by_url.get(&v6_url.0) {
+                    existing.clone()
+                } else if proxy_has_pac {
+                    let pac_res = run_guarded("c07_pac_v6".into(), CheckId::C07, || {
+                        check_c07_pac_resolve(
+                            "c07_pac_v6".into(),
+                            v6_url,
+                            config.no_external,
+                            platform,
+                            &v6_http_cx,
+                        )
+                    });
+                    let chosen = match &pac_res.observation {
+                        Observation::ProxyResolution {
+                            applies: true,
+                            proxy_url: Some(p),
+                            ..
+                        } => Some(p.clone()),
+                        Observation::ProxyResolution {
+                            applies: false,
+                            pac_error: false,
+                            skipped_no_external: false,
+                            ..
+                        } => None,
+                        _ => static_proxy_for(v6_url),
+                    };
+                    results.push(pac_res);
+                    chosen
+                } else {
+                    static_proxy_for(v6_url)
+                };
                 let r6 = run_guarded("c11_ctrl_v6".into(), CheckId::C11, || {
                     check_c11_http(
                         "c11_ctrl_v6".into(),
-                        &config.control_ipv6_http_url,
-                        active_proxy_for_http,
+                        v6_url,
+                        v6_proxy.as_ref(),
                         true,
                         false,
                         false,

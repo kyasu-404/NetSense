@@ -153,23 +153,30 @@ fn eval_rule_input(id: RuleId, f: &Facts) -> EvalInput {
                 need_for_high: Tri::True,
             }
         }
-        RuleId::H08 => EvalInput {
-            require: Tri::all([
-                Tri::from_bool(f.external_allowed),
-                f.route_found,
-                f.local_path_ok(),
-                f.proxy_applies.not(),
-                f.ext_fail_eq_3(),
-            ]),
-            signs: vec![
-                (f.ext_fail_eq_3(), Strength::Characteristic, "transport"),
-                (f.control_http_failed, Strength::Characteristic, "http"),
-                (f.ncsi_internet.not(), Strength::Indirect, "ncsi"),
-            ],
-            refute: f.web_ok,
-            weaken: Tri::False,
-            need_for_high: Tri::True,
-        },
+        RuleId::H08 => {
+            let h08_route_found = if f.control_route_found == Tri::Unknown {
+                f.route_found
+            } else {
+                f.control_route_found
+            };
+            EvalInput {
+                require: Tri::all([
+                    Tri::from_bool(f.external_allowed),
+                    h08_route_found,
+                    f.local_path_ok(),
+                    f.proxy_applies.not(),
+                    f.ext_fail_eq_3(),
+                ]),
+                signs: vec![
+                    (f.ext_fail_eq_3(), Strength::Characteristic, "transport"),
+                    (f.control_http_failed, Strength::Characteristic, "http"),
+                    (f.ncsi_internet.not(), Strength::Indirect, "ncsi"),
+                ],
+                refute: f.web_ok,
+                weaken: Tri::False,
+                need_for_high: Tri::True,
+            }
+        }
         RuleId::H09 => EvalInput {
             require: f.local_path_ok(),
             signs: vec![(f.sys_dns_down(), Strength::Direct, "dns")],

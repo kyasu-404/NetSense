@@ -471,11 +471,15 @@ impl Anonymizer {
             Observation::ProxyConfig {
                 pac_url,
                 proxy,
+                proxy_bypass,
                 winhttp_proxy,
                 ..
             } => {
                 *pac_url = pac_url.as_ref().map(|u| self.anonymize_url(u));
                 *proxy = proxy.as_ref().map(|h| self.anonymize_host(h));
+                for b in proxy_bypass {
+                    *b = self.anonymize_host(&HostName(b.clone())).0;
+                }
                 *winhttp_proxy = winhttp_proxy.as_ref().map(|h| self.anonymize_host(h));
             }
             Observation::ProxyResolution {

@@ -799,3 +799,176 @@ fn selected_adapter_not_confirmed_when_http_succeeds_via_wifi_or_unconfirmed_pro
         );
     }
 }
+
+#[test]
+fn target_route_multi_addr_tcp_and_actual_http_family_facts() {
+    use ns_analysis::extract_facts;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, Family, Observation, PathInfo, Scope, TargetId,
+        Timestamp, UrlValue,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Resource);
+    cfg.target = Some(TargetSpec::parse("https://vpn.corp.local/").unwrap());
+
+    let results = vec![
+        CheckResult {
+            id: ResultId("c04_primary".into()),
+            check: CheckId::C04,
+            scope: Scope {
+                family: Some(Family::V4),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                remote: Some(SensitiveIp("1.1.1.1".parse().unwrap())),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 1000,
+            status: CheckStatus::Ok,
+            observation: Observation::Route {
+                found: true,
+                has_gateway: true,
+                via_tunnel: false,
+                gw_in_prefix: Some(true),
+                next_hop: Some(SensitiveIp("192.168.1.1".parse().unwrap())),
+                metric: Some(25),
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c04_target".into()),
+            check: CheckId::C04,
+            scope: Scope {
+                family: Some(Family::V4),
+                target: Some(TargetId("https://vpn.corp.local/".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(10)),
+                remote: Some(SensitiveIp("10.50.0.10".parse().unwrap())),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 0,
+            timeout_ms: 1000,
+            status: CheckStatus::Ok,
+            observation: Observation::Route {
+                found: true,
+                has_gateway: false,
+                via_tunnel: true,
+                gw_in_prefix: None,
+                next_hop: None,
+                metric: Some(10),
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        // First address Ok, second address fails -> must keep Ok
+        CheckResult {
+            id: ResultId("c10_target".into()),
+            check: CheckId::C10,
+            scope: Scope {
+                family: Some(Family::V6),
+                target: Some(TargetId("https://vpn.corp.local/".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(10)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 5,
+            timeout_ms: 3000,
+            status: CheckStatus::Ok,
+            observation: Observation::Tcp {
+                target: SensitiveIp("2001:db8::10".parse().unwrap()),
+                port: 443,
+                is_control: false,
+                is_user_target: true,
+                is_unc_445: false,
+                outcome: TcpResultKind::Ok,
+                rtt_ms: Some(5),
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        CheckResult {
+            id: ResultId("c10_target_1".into()),
+            check: CheckId::C10,
+            scope: Scope {
+                family: Some(Family::V4),
+                target: Some(TargetId("https://vpn.corp.local/".into())),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(10)),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 5,
+            timeout_ms: 3000,
+            status: CheckStatus::Failed,
+            observation: Observation::Tcp {
+                target: SensitiveIp("10.50.0.10".parse().unwrap()),
+                port: 443,
+                is_control: false,
+                is_user_target: true,
+                is_unc_445: false,
+                outcome: TcpResultKind::Timeout,
+                rtt_ms: None,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+        // Control IPv6 HTTP actually connected over V6
+        CheckResult {
+            id: ResultId("c11_ctrl_v6".into()),
+            check: CheckId::C11,
+            scope: Scope {
+                family: Some(Family::V6),
+                target: Some(TargetId(
+                    "http://ipv6.msftconnecttest.com/connecttest.txt".into(),
+                )),
+                ..Default::default()
+            },
+            path: PathInfo {
+                iface: Some(Luid(1)),
+                remote: Some(SensitiveIp("2001:db8::99".parse().unwrap())),
+                ..Default::default()
+            },
+            started: Timestamp(0),
+            duration_ms: 5,
+            timeout_ms: 8000,
+            status: CheckStatus::Ok,
+            observation: Observation::Http {
+                url: UrlValue("http://ipv6.msftconnecttest.com/connecttest.txt".into()),
+                is_control_http: true,
+                is_control_https: false,
+                is_user_target: false,
+                via_proxy: false,
+                status_code: Some(200),
+                control_match: Some(true),
+                redirect: false,
+                tls_error: TlsErrorKind::None,
+                proxy_connect: ProxyConnectKind::None,
+                date_skew_s: Some(0),
+                location_header: None,
+            },
+            os_error: None,
+            depends_on: vec![],
+        },
+    ];
+
+    let (facts, _) = extract_facts(&results, &cfg, false);
+    assert_eq!(facts.route_found, Tri::True);
+    assert_eq!(facts.control_route_found, Tri::True);
+    assert_eq!(facts.via_tunnel, Tri::True);
+    assert_eq!(facts.tgt_tcp, Some(TcpResultKind::Ok));
+    assert_eq!(facts.tgt_tcp_ok, Tri::True);
+    assert_eq!(facts.v6_ok, Tri::True);
+    assert_eq!(facts.family, None, "dual-stack target should yield family=None");
+}

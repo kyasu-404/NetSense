@@ -402,7 +402,12 @@ impl RecBuilder {
         addrs: Vec<SensitiveIp>,
         path_iface: Option<Luid>,
     ) {
-        let req = DnsRequest {
+        let rcode = Some(match outcome {
+            DnsOutcomeKind::Resolved => 0,
+            DnsOutcomeKind::Nxdomain => 3,
+            _ => 2,
+        });
+        let req_a = DnsRequest {
             name: HostName(name.into()),
             record_type: DnsRecordType::A,
             server: None,
@@ -412,15 +417,24 @@ impl RecBuilder {
             attempt: 0,
         };
         self.put(
-            RequestKey::dns_query(&req),
+            RequestKey::dns_query(&req_a),
             RecordedValue::DnsOutcome(DnsOutcome {
                 outcome,
-                rcode: Some(match outcome {
-                    DnsOutcomeKind::Resolved => 0,
-                    DnsOutcomeKind::Nxdomain => 3,
-                    _ => 2,
-                }),
+                rcode,
                 addrs,
+                path_iface,
+            }),
+        );
+        let req_aaaa = DnsRequest {
+            record_type: DnsRecordType::Aaaa,
+            ..req_a
+        };
+        self.put(
+            RequestKey::dns_query(&req_aaaa),
+            RecordedValue::DnsOutcome(DnsOutcome {
+                outcome,
+                rcode,
+                addrs: vec![],
                 path_iface,
             }),
         );
@@ -438,7 +452,12 @@ impl RecBuilder {
             RequestKey::best_interface(s.0),
             RecordedValue::Luid(estimated_iface),
         );
-        let req = DnsRequest {
+        let rcode = Some(if outcome == DnsOutcomeKind::Resolved {
+            0
+        } else {
+            2
+        });
+        let req_a = DnsRequest {
             name: HostName(name.into()),
             record_type: DnsRecordType::A,
             server: Some(s),
@@ -448,19 +467,28 @@ impl RecBuilder {
             attempt: 0,
         };
         self.put(
-            RequestKey::dns_query(&req),
+            RequestKey::dns_query(&req_a),
             RecordedValue::DnsOutcome(DnsOutcome {
                 outcome,
-                rcode: Some(if outcome == DnsOutcomeKind::Resolved {
-                    0
-                } else {
-                    2
-                }),
+                rcode,
                 addrs: if outcome == DnsOutcomeKind::Resolved {
                     vec![ip("93.184.216.34")]
                 } else {
                     vec![]
                 },
+                path_iface: None,
+            }),
+        );
+        let req_aaaa = DnsRequest {
+            record_type: DnsRecordType::Aaaa,
+            ..req_a
+        };
+        self.put(
+            RequestKey::dns_query(&req_aaaa),
+            RecordedValue::DnsOutcome(DnsOutcome {
+                outcome,
+                rcode,
+                addrs: vec![],
                 path_iface: None,
             }),
         );
@@ -1129,6 +1157,18 @@ fn build_all_fixtures() -> Vec<(String, RecordingFile, ExpectedFixture)> {
             DnsOutcomeKind::Resolved,
             vec![ip("203.0.113.10")],
             Some(Luid(1)),
+        );
+        b.put(
+            RequestKey::best_route(addr("203.0.113.10"), None),
+            RecordedValue::Route(Route {
+                iface: Luid(1),
+                destination: ip("0.0.0.0"),
+                prefix_len: 0,
+                next_hop: Some(ip("192.168.1.1")),
+                metric: 25,
+                via_tunnel: false,
+                gw_in_prefix: Some(true),
+            }),
         );
         b.set_tcp(
             addr("203.0.113.10"),
@@ -2028,6 +2068,18 @@ fn build_all_fixtures() -> Vec<(String, RecordingFile, ExpectedFixture)> {
             vec![ip("203.0.113.30")],
             Some(Luid(1)),
         );
+        b.put(
+            RequestKey::best_route(addr("203.0.113.30"), None),
+            RecordedValue::Route(Route {
+                iface: Luid(1),
+                destination: ip("0.0.0.0"),
+                prefix_len: 0,
+                next_hop: Some(ip("192.168.1.1")),
+                metric: 25,
+                via_tunnel: false,
+                gw_in_prefix: Some(true),
+            }),
+        );
         b.set_tcp(
             addr("203.0.113.30"),
             443,
@@ -2077,6 +2129,18 @@ fn build_all_fixtures() -> Vec<(String, RecordingFile, ExpectedFixture)> {
             DnsOutcomeKind::Resolved,
             vec![ip("192.168.1.40")],
             Some(Luid(1)),
+        );
+        b.put(
+            RequestKey::best_route(addr("192.168.1.40"), None),
+            RecordedValue::Route(Route {
+                iface: Luid(1),
+                destination: ip("192.168.1.0"),
+                prefix_len: 24,
+                next_hop: None,
+                metric: 25,
+                via_tunnel: false,
+                gw_in_prefix: None,
+            }),
         );
         b.set_tcp(
             addr("192.168.1.40"),

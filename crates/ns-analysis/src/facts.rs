@@ -49,6 +49,7 @@ pub struct Facts {
 
     // route
     pub route_found: Tri,
+    pub control_route_found: Tri,
     pub has_gateway: Tri,
     pub via_tunnel: Tri,
 
@@ -242,6 +243,11 @@ pub fn extract_facts(
     let mut v4_any_fail = false;
     let mut v6_any_ok = false;
     let mut v6_any_fail = false;
+    let mut target_saw_v4 = false;
+    let mut target_saw_v6 = false;
+    let mut target_saw_dual = false;
+    let mut control_route: Option<(bool, bool, bool, Option<bool>)> = None;
+    let mut target_routes: Vec<(bool, bool, bool, Option<bool>)> = Vec::new();
     let mut sys_target_dns_ok = 0usize;
     let mut all_configured_dns_local = true;
     let mut saw_any_configured_dns = false;
@@ -315,11 +321,16 @@ pub fn extract_facts(
                 ..
             } => {
                 if sel_luid.is_none() || r.scope.iface == sel_luid || r.path.iface == sel_luid {
-                    f.route_found = Tri::from_bool(*found);
-                    f.has_gateway = Tri::from_bool(*has_gateway);
-                    f.via_tunnel = Tri::from_bool(*via_tunnel);
-                    if let Some(g) = gw_in_prefix {
-                        f.gw_in_prefix = Tri::from_bool(*g);
+                    let entry = (*found, *has_gateway, *via_tunnel, *gw_in_prefix);
+                    if r.scope.target.is_some() {
+                        target_routes.push(entry);
+                        match r.scope.family {
+                            Some(Family::V4) => target_saw_v4 = true,
+                            Some(Family::V6) => target_saw_v6 = true,
+                            None => target_saw_dual = true,
+                        }
+                    } else {
+                        control_route = Some(entry);
                     }
                     f.evidence_ids.push(r.id.clone());
                 }
@@ -383,10 +394,20 @@ pub fn extract_facts(
                 ..
             } => {
                 if *skipped_no_external {
-                    f.proxy_applies = Tri::Unknown;
+                    if f.proxy_applies == Tri::Unknown {
+                        f.proxy_applies = Tri::Unknown;
+                    }
                 } else {
-                    f.proxy_applies = Tri::from_bool(*applies);
-                    f.pac_error = Tri::from_bool(*pac_error);
+                    if *applies {
+                        f.proxy_applies = Tri::True;
+                    } else if f.proxy_applies == Tri::Unknown {
+                        f.proxy_applies = Tri::False;
+                    }
+                    if *pac_error {
+                        f.pac_error = Tri::True;
+                    } else if f.pac_error == Tri::Unknown {
+                        f.pac_error = Tri::False;
+                    }
                 }
                 f.evidence_ids.push(r.id.clone());
             }
@@ -398,6 +419,11 @@ pub fn extract_facts(
             } => {
                 if matches_iface(sel_luid, r) {
                     if *is_target {
+                        match r.scope.family {
+                            Some(Family::V4) => target_saw_v4 = true,
+                            Some(Family::V6) => target_saw_v6 = true,
+                            None => target_saw_dual = true,
+                        }
                         match outcome {
                             DnsOutcomeKind::Resolved => {
                                 f.tgt_name_resolved = Tri::True;
@@ -499,12 +525,23 @@ pub fn extract_facts(
                         f.policy_denied = Tri::True;
                     }
                     if *is_user_target {
-                        f.tgt_tcp = Some(*outcome);
-                        f.tgt_tcp_ok = Tri::from_bool(*outcome == TcpResultKind::Ok);
+                        match r.scope.family {
+                            Some(Family::V4) => target_saw_v4 = true,
+                            Some(Family::V6) => target_saw_v6 = true,
+                            None => target_saw_dual = true,
+                        }
+                        if f.tgt_tcp != Some(TcpResultKind::Ok) {
+                            f.tgt_tcp = Some(*outcome);
+                            f.tgt_tcp_ok = Tri::from_bool(*outcome == TcpResultKind::Ok);
+                        }
                     }
                     if *is_control {
-                        match target.0 {
-                            std::net::IpAddr::V4(_) => match outcome {
+                        let fam = r.scope.family.unwrap_or(match target.0 {
+                            std::net::IpAddr::V4(_) => Family::V4,
+                            std::net::IpAddr::V6(_) => Family::V6,
+                        });
+                        match fam {
+                            Family::V4 => match outcome {
                                 TcpResultKind::Ok => {
                                     f.ext_ok_count += 1;
                                     f.beyond_gw_ok = Tri::True;
@@ -518,7 +555,7 @@ pub fn extract_facts(
                                     v4_any_fail = true;
                                 }
                             },
-                            std::net::IpAddr::V6(_) => match outcome {
+                            Family::V6 => match outcome {
                                 TcpResultKind::Ok => v6_any_ok = true,
                                 _ => v6_any_fail = true,
                             },
@@ -568,6 +605,11 @@ pub fn extract_facts(
                         if *control_match == Some(true) {
                             f.control_http_match = Tri::True;
                             f.web_ok = Tri::True;
+                            match r.scope.family {
+                                Some(Family::V4) => v4_any_ok = true,
+                                Some(Family::V6) => v6_any_ok = true,
+                                None => {}
+                            }
                         } else if *redirect {
                             f.control_http_redirect = Tri::True;
                         } else if *via_proxy && matches!(status_code, Some(407 | 502 | 503 | 504)) {
@@ -578,6 +620,11 @@ pub fn extract_facts(
                             f.control_http_mismatch = Tri::True;
                         } else {
                             f.control_http_failed = Tri::True;
+                            match r.scope.family {
+                                Some(Family::V4) => v4_any_fail = true,
+                                Some(Family::V6) => v6_any_fail = true,
+                                None => {}
+                            }
                         }
                     }
                     if *is_control_https {
@@ -585,12 +632,28 @@ pub fn extract_facts(
                             f.tls_error = Some(*tls_error);
                         } else if status_code.is_some() {
                             f.web_ok = Tri::True;
+                            match r.scope.family {
+                                Some(Family::V4) => v4_any_ok = true,
+                                Some(Family::V6) => v6_any_ok = true,
+                                None => {}
+                            }
                             if f.tls_error.is_none() {
                                 f.tls_error = Some(TlsErrorKind::None);
+                            }
+                        } else {
+                            match r.scope.family {
+                                Some(Family::V4) => v4_any_fail = true,
+                                Some(Family::V6) => v6_any_fail = true,
+                                None => {}
                             }
                         }
                     }
                     if *is_user_target {
+                        match r.scope.family {
+                            Some(Family::V4) => target_saw_v4 = true,
+                            Some(Family::V6) => target_saw_v6 = true,
+                            None => target_saw_dual = true,
+                        }
                         f.tgt_http_status = *status_code;
                         f.tgt_http_redirect = *redirect;
                         f.tgt_http_via_proxy = *via_proxy;
@@ -698,6 +761,31 @@ pub fn extract_facts(
         }
     }
 
+    if let Some((found, _, _, _)) = control_route {
+        f.control_route_found = Tri::from_bool(found);
+    }
+
+    let chosen_route = if f.target_is_set && !target_routes.is_empty() {
+        let any_found = target_routes.iter().any(|(found, _, _, _)| *found);
+        let picked = target_routes
+            .iter()
+            .copied()
+            .find(|(found, _, via_tun, _)| *found && *via_tun)
+            .or_else(|| target_routes.iter().copied().find(|(found, _, _, _)| *found))
+            .or_else(|| target_routes.first().copied());
+        picked.map(|(_, has_gw, via_tun, gw_in_pfx)| (any_found, has_gw, via_tun, gw_in_pfx))
+    } else {
+        control_route
+    };
+    if let Some((found, has_gw, via_tun, gw_in_pfx)) = chosen_route {
+        f.route_found = Tri::from_bool(found);
+        f.has_gateway = Tri::from_bool(has_gw);
+        f.via_tunnel = Tri::from_bool(via_tun);
+        if let Some(g) = gw_in_pfx {
+            f.gw_in_prefix = Tri::from_bool(g);
+        }
+    }
+
     // Если контрольный HTTP не сработал, но цель — HTTPS и TCP прошёл, не перетираем явный сбой.
     if sys_target_dns_ok > 0 && f.sys_ok_count == 0 {
         f.sys_ok_count = sys_target_dns_ok;
@@ -713,6 +801,26 @@ pub fn extract_facts(
     } else if v6_any_fail {
         f.v6_ok = Tri::False;
     }
+
+    f.family = if f.target_is_set && (target_saw_v4 || target_saw_v6 || target_saw_dual) {
+        if target_saw_dual || (target_saw_v4 && target_saw_v6) {
+            None
+        } else if target_saw_v6 {
+            Some(Family::V6)
+        } else {
+            Some(Family::V4)
+        }
+    } else {
+        let saw_ctrl_v4 = v4_any_ok || v4_any_fail;
+        let saw_ctrl_v6 = v6_any_ok || v6_any_fail;
+        if saw_ctrl_v4 && saw_ctrl_v6 {
+            None
+        } else if saw_ctrl_v6 {
+            Some(Family::V6)
+        } else {
+            Some(Family::V4)
+        }
+    };
 
     // Если контрольные внешние TCP-пробы отсутствуют полностью, учитываем недостающие до expected (T28).
     if f.ext_total_expected > 0 {

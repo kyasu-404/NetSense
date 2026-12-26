@@ -467,6 +467,7 @@ pub fn check_c07_proxy_config(id: String, platform: &dyn Platform, cx: &OpCtx) -
                 pac_url: cfg.pac_url,
                 proxy: cfg.proxy,
                 proxy_port: cfg.proxy_port,
+                proxy_bypass: cfg.proxy_bypass,
                 winhttp_proxy: cfg.winhttp_proxy,
                 proxy_required: cfg.proxy_required,
             },
@@ -568,6 +569,133 @@ pub fn check_c07_pac_resolve(
     }
 }
 
+fn merge_dns_outcomes(
+    a_res: Result<ns_platform::DnsOutcome, OsError>,
+    aaaa_res: Result<ns_platform::DnsOutcome, OsError>,
+) -> (Result<ns_platform::DnsOutcome, OsError>, Option<Family>) {
+    let (a_ok, aaaa_ok) = match (a_res, aaaa_res) {
+        (Ok(a), Ok(aaaa)) => (Some(a), Some(aaaa)),
+        (Ok(a), Err(_)) => (Some(a), None),
+        (Err(_), Ok(aaaa)) => (None, Some(aaaa)),
+        (Err(e_a), Err(_)) => return (Err(e_a), None),
+    };
+
+    let mut addrs_v4 = Vec::new();
+    let mut addrs_v6 = Vec::new();
+    for out in [a_ok.as_ref(), aaaa_ok.as_ref()].into_iter().flatten() {
+        for &ip in &out.addrs {
+            let dst = if ip.0.is_ipv4() {
+                &mut addrs_v4
+            } else {
+                &mut addrs_v6
+            };
+            if !dst.contains(&ip) {
+                dst.push(ip);
+            }
+        }
+    }
+    let has_v4 = !addrs_v4.is_empty();
+    let has_v6 = !addrs_v6.is_empty();
+    let family = match (has_v4, has_v6) {
+        (true, false) => Some(Family::V4),
+        (false, true) => Some(Family::V6),
+        _ => None,
+    };
+    let mut addrs = addrs_v4;
+    addrs.extend(addrs_v6);
+
+    let (outcome, rcode) = if let Some(o) = [a_ok.as_ref(), aaaa_ok.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|o| o.outcome == DnsOutcomeKind::Resolved && !o.addrs.is_empty())
+    {
+        (DnsOutcomeKind::Resolved, o.rcode)
+    } else if let Some(o) = [a_ok.as_ref(), aaaa_ok.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|o| o.outcome == DnsOutcomeKind::Nxdomain)
+    {
+        (DnsOutcomeKind::Nxdomain, o.rcode)
+    } else if let Some(o) = [a_ok.as_ref(), aaaa_ok.as_ref()]
+        .into_iter()
+        .flatten()
+        .find(|o| o.outcome == DnsOutcomeKind::Resolved)
+    {
+        (DnsOutcomeKind::Resolved, o.rcode)
+    } else {
+        let first = a_ok
+            .as_ref()
+            .or(aaaa_ok.as_ref())
+            .expect("at least one DNS outcome present");
+        (first.outcome, first.rcode)
+    };
+
+    let path_iface = a_ok
+        .as_ref()
+        .and_then(|o| o.path_iface)
+        .or_else(|| aaaa_ok.as_ref().and_then(|o| o.path_iface));
+
+    (
+        Ok(ns_platform::DnsOutcome {
+            outcome,
+            rcode,
+            addrs,
+            path_iface,
+        }),
+        family,
+    )
+}
+
+fn run_dns_a_and_aaaa(
+    name: &HostName,
+    server: Option<SensitiveIp>,
+    iface_index: Option<u32>,
+    bypass_cache: bool,
+    timeout_ms: u32,
+    platform: &dyn Platform,
+    cx: &OpCtx,
+) -> (Result<ns_platform::DnsOutcome, OsError>, Option<Family>) {
+    let req_a = DnsRequest {
+        name: name.clone(),
+        record_type: DnsRecordType::A,
+        server,
+        iface_index,
+        bypass_cache,
+        timeout_ms,
+        attempt: 0,
+    };
+    let req_aaaa = DnsRequest {
+        name: name.clone(),
+        record_type: DnsRecordType::Aaaa,
+        server,
+        iface_index,
+        bypass_cache,
+        timeout_ms,
+        attempt: 0,
+    };
+
+    let (a_res, aaaa_res) = if platform.is_replay() {
+        (
+            platform.dns_query(req_a, cx),
+            platform.dns_query(req_aaaa, cx),
+        )
+    } else {
+        std::thread::scope(|s| {
+            let h_a = s.spawn(|| platform.dns_query(req_a, cx));
+            let h_aaaa = s.spawn(|| platform.dns_query(req_aaaa, cx));
+            let r_a = h_a
+                .join()
+                .unwrap_or_else(|_| Err(OsError::panic_err("dns_a_panic")));
+            let r_aaaa = h_aaaa
+                .join()
+                .unwrap_or_else(|_| Err(OsError::panic_err("dns_aaaa_panic")));
+            (r_a, r_aaaa)
+        })
+    };
+
+    merge_dns_outcomes(a_res, aaaa_res)
+}
+
 /// C08: системное разрешение имён без кеша (`pDnsServerList = NULL`).
 /// Поправка v0.3.1: без выбора адаптера `InterfaceIndex = 0`, с выбором — индекс выбранного адаптера.
 pub fn check_c08_dns_system(
@@ -579,26 +707,26 @@ pub fn check_c08_dns_system(
     cx: &OpCtx,
 ) -> CheckResult {
     let iface_index = selected_iface.map(|(_, idx)| idx).unwrap_or(0);
-    let req = DnsRequest {
-        name: name.clone(),
-        record_type: DnsRecordType::A,
-        server: None,
-        iface_index: if iface_index > 0 {
+    let (res, family) = run_dns_a_and_aaaa(
+        name,
+        None,
+        if iface_index > 0 {
             Some(iface_index)
         } else {
             None
         },
-        bypass_cache: true,
-        timeout_ms: 4000,
-        attempt: 0,
-    };
+        true,
+        4000,
+        platform,
+        cx,
+    );
     let scope = Scope {
         iface: selected_iface.map(|(l, _)| l),
-        family: Some(Family::V4),
+        family,
         target: Some(TargetId(name.0.clone())),
         via: Via::Direct,
     };
-    match platform.dns_query(req, cx) {
+    match res {
         Ok(out) => {
             let public_name_private_ip = !is_target
                 && !out.addrs.is_empty()
@@ -669,26 +797,14 @@ pub fn check_c09_dns_direct(
     cx: &OpCtx,
 ) -> CheckResult {
     let estimated_iface = platform.best_interface(server.0, cx).ok();
-    let req = DnsRequest {
-        name: name.clone(),
-        record_type: DnsRecordType::A,
-        server: Some(server),
-        iface_index: None,
-        bypass_cache: true,
-        timeout_ms: 2000,
-        attempt: 0,
-    };
-    let family = match server.0 {
-        IpAddr::V4(_) => Family::V4,
-        IpAddr::V6(_) => Family::V6,
-    };
+    let (res, family) = run_dns_a_and_aaaa(name, Some(server), None, true, 2000, platform, cx);
     let scope = Scope {
         iface: None,
-        family: Some(family),
+        family,
         target: Some(TargetId(server.to_string())),
         via: Via::Direct,
     };
-    match platform.dns_query(req, cx) {
+    match res {
         Ok(out) => {
             let status = match out.outcome {
                 DnsOutcomeKind::Resolved | DnsOutcomeKind::Nxdomain => CheckStatus::Ok,
@@ -823,6 +939,22 @@ pub fn check_c10_tcp(
     }
 }
 
+fn url_literal_or_hint_family(url: &str) -> Option<Family> {
+    if let Some(host) = ns_platform::url_host(url)
+        && let Ok(ip) = host.parse::<IpAddr>()
+    {
+        return Some(match ip {
+            IpAddr::V4(_) => Family::V4,
+            IpAddr::V6(_) => Family::V6,
+        });
+    }
+    if url.contains("ipv6.") {
+        Some(Family::V6)
+    } else {
+        Some(Family::V4)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn check_c11_http(
     id: String,
@@ -839,12 +971,8 @@ pub fn check_c11_http(
         Some(p) => Via::Proxy(ProxyId(p.0.clone())),
         None => Via::Direct,
     };
-    let family = if url.0.contains("ipv6.") {
-        Some(Family::V6)
-    } else {
-        Some(Family::V4)
-    };
-    let scope = Scope {
+    let family = url_literal_or_hint_family(&url.0);
+    let mut scope = Scope {
         iface: None,
         family,
         target: Some(TargetId(url.0.clone())),
@@ -873,6 +1001,14 @@ pub fn check_c11_http(
     };
     match platform.http_get(req, cx) {
         Ok(out) => {
+            scope.family = out
+                .remote_ip
+                .or(out.local_ip)
+                .map(|ip| match ip.0 {
+                    IpAddr::V4(_) => Family::V4,
+                    IpAddr::V6(_) => Family::V6,
+                })
+                .or(scope.family);
             let control_match = if is_control_http {
                 match (out.status_code, out.body.as_deref(), expected_body) {
                     (Some(200), Some(body), Some(exp)) if !out.redirect => Some(body.trim() == exp),
@@ -1368,8 +1504,8 @@ pub fn check_c18_path_mtu(
     let mut best_payload = small_payload;
     let mut any_too_big = full_too_big;
 
-    // В живом режиме (не replay) уточняем максимальный Path MTU двоичным поиском.
-    if !platform.is_replay() && !full_ok && full_payload > small_payload + 1 {
+    // Уточняем максимальный Path MTU двоичным поиском одинаково в live и replay.
+    if !full_ok && full_payload > small_payload + 1 {
         let mut lo = small_payload;
         let mut hi = full_payload.saturating_sub(1);
         for _ in 0..10 {
@@ -1483,7 +1619,7 @@ pub fn trace_route_hops(
                     silent_streak = 0;
                 } else {
                     silent_streak += 1;
-                    if !platform.is_replay() && ttl >= 3 && silent_streak >= 5 {
+                    if ttl >= 3 && silent_streak >= 5 {
                         break;
                     }
                 }
