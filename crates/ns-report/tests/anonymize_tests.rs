@@ -5,12 +5,14 @@ use std::sync::Arc;
 use ns_analysis::analyze;
 use ns_model::{
     AdapterKind, CheckId, CheckResult, CheckStatus, DadState, DiagConfig, HostName,
-    HypothesisState, IfIndex, Luid, MacAddr, Observation, OsError, OsErrorKind, PathInfo, ResultId,
-    RunMode, Scenario, Scope, SensitiveIp, Ssid, TargetSpec, Timestamp, UrlValue,
+    HypothesisState, IfIndex, Luid, MacAddr, Observation, OsError, OsErrorKind, OverallStatus,
+    PathInfo, ProxyId, ResultId, RuleId, RunMode, Scenario, Scope, SensitiveIp, Ssid, TargetId,
+    TargetSpec, Timestamp, UrlValue, Via,
 };
 use ns_platform::{
-    AdapterRecord, AddressEntry, CancellationToken, DeviceStateRecord, Inventory, RecordedEntry,
-    RecordedValue, RecordingFile, ReplayPlatform, RequestKey, SystemData, SystemQuery,
+    AdapterRecord, AddressEntry, CancellationToken, DeviceStateRecord, HttpOutcome, HttpRequest,
+    Inventory, ProxyChoice, ProxyConfig, RecordedEntry, RecordedValue, RecordingFile,
+    ReplayPlatform, RequestKey, SystemData, SystemQuery,
 };
 use ns_report::{Anonymizer, OsMeta, ReportDocument, render_html, render_json, render_txt};
 use ns_runner::{RunnerOptions, run_diagnostics};
@@ -368,4 +370,478 @@ fn anonymized_recording_replays_to_same_hypotheses() {
             .collect();
         assert_eq!(active_orig, active_anon, "{id}: active hypotheses diverged");
     }
+}
+
+fn load_fixture_recording(id: &str) -> RecordingFile {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let raw = std::fs::read_to_string(root.join("fixtures").join(id).join("record.json")).unwrap();
+    RecordingFile::from_json(&raw).unwrap()
+}
+
+#[test]
+fn anonymizes_scope_via_proxy_and_proxy_bypass_in_json_html_txt_and_recording() {
+    let proxy_url = UrlValue("http://CANARY_PROXY.corp.local:8080".into());
+    let proxy_noscheme = UrlValue("CANARY_PROXY_NOSCHEME.corp.local:8080".into());
+    let ipv6_proxy = UrlValue("http://[2001:db8::1]:8080".into());
+    let ipv6_bare = UrlValue("http://[2001:db8::1]".into());
+    let ipv6_noscheme = UrlValue("[2001:db8::1]:8080".into());
+    let ipv6_noscheme_bare = UrlValue("[2001:db8::1]".into());
+
+    let mut doc = ReportDocument::from_diagnosis(
+        "0.1.0",
+        OsMeta {
+            name: "Windows".into(),
+            version: "10.0.19045".into(),
+            arch: "x86_64".into(),
+        },
+        Scenario::Resource,
+        RunMode::Quick,
+        None,
+        vec![],
+        vec![
+            CheckResult {
+                id: ResultId("c07_cfg".into()),
+                check: CheckId::C07,
+                scope: Scope::default(),
+                path: PathInfo::default(),
+                started: Timestamp(0),
+                duration_ms: 1,
+                timeout_ms: 5000,
+                status: CheckStatus::Ok,
+                observation: Observation::ProxyConfig {
+                    auto_detect: false,
+                    pac_url: None,
+                    proxy: Some(HostName("CANARY_PROXY.corp.local".into())),
+                    proxy_port: Some(8080),
+                    proxy_bypass: vec!["*.CANARY_BYPASS.corp".into()],
+                    winhttp_proxy: Some(HostName("CANARY_PROXY.corp.local".into())),
+                    proxy_required: false,
+                },
+                os_error: None,
+                depends_on: vec![],
+            },
+            CheckResult {
+                id: ResultId("c11_via_proxy".into()),
+                check: CheckId::C11,
+                scope: Scope {
+                    via: Via::Proxy(ProxyId(proxy_url.0.clone())),
+                    ..Default::default()
+                },
+                path: PathInfo::default(),
+                started: Timestamp(0),
+                duration_ms: 1,
+                timeout_ms: 8000,
+                status: CheckStatus::Ok,
+                observation: Observation::ProxyResolution {
+                    applies: true,
+                    proxy_url: Some(proxy_noscheme.clone()),
+                    proxy_host: Some(HostName("CANARY_PROXY_NOSCHEME.corp.local".into())),
+                    proxy_port: Some(8080),
+                    pac_error: false,
+                    skipped_no_external: false,
+                },
+                os_error: None,
+                depends_on: vec![],
+            },
+        ],
+        ns_model::DiagnosisReport {
+            status: OverallStatus::Confirmed,
+            reach: ns_model::ReachLevel::Resource,
+            adapter_reach: None,
+            hypotheses: vec![],
+            not_checked: vec![],
+            limitations: vec![],
+            policy_violations: 0,
+        },
+    );
+
+    let mut rec = RecordingFile {
+        schema_version: ns_platform::RECORD_SCHEMA_VERSION,
+        config: DiagConfig::default_for(Scenario::Resource),
+        cancelled_at_start: false,
+        cancelled: false,
+        entries: vec![
+            RecordedEntry {
+                key: RequestKey::proxy_config(),
+                duration_ms: 1,
+                value: RecordedValue::ProxyConfig(ProxyConfig {
+                    auto_detect: false,
+                    pac_url: None,
+                    proxy: Some(HostName("CANARY_PROXY.corp.local".into())),
+                    proxy_port: Some(8080),
+                    proxy_bypass: vec!["*.CANARY_BYPASS.corp".into()],
+                    winhttp_proxy: Some(HostName("CANARY_PROXY.corp.local".into())),
+                    proxy_required: false,
+                }),
+            },
+            RecordedEntry {
+                key: RequestKey::http_get(&HttpRequest {
+                    url: UrlValue("http://www.msftconnecttest.com/connecttest.txt".into()),
+                    via_proxy: Some(proxy_url.clone()),
+                    timeout_ms: 8000,
+                    attempt: 0,
+                }),
+                duration_ms: 1,
+                value: RecordedValue::HttpOutcome(HttpOutcome {
+                    status_code: Some(200),
+                    body: Some("Microsoft Connect Test".into()),
+                    redirect: false,
+                    location_header: None,
+                    date_skew_s: Some(0),
+                    tls_error: ns_model::TlsErrorKind::None,
+                    proxy_connect: ns_model::ProxyConnectKind::Ok,
+                    path_iface: None,
+                    local_ip: None,
+                    remote_ip: None,
+                }),
+            },
+            RecordedEntry {
+                key: RequestKey::proxy_for_url("http://www.msftconnecttest.com/connecttest.txt"),
+                duration_ms: 1,
+                value: RecordedValue::ProxyChoice(ProxyChoice {
+                    applies: true,
+                    proxy_url: Some(proxy_noscheme.clone()),
+                    proxy_host: Some(HostName("CANARY_PROXY_NOSCHEME.corp.local".into())),
+                    proxy_port: Some(8080),
+                    pac_error: false,
+                }),
+            },
+            RecordedEntry {
+                key: RequestKey::system_info(&SystemQuery::DomainController),
+                duration_ms: 1,
+                value: RecordedValue::SystemData(SystemData::DomainController {
+                    domain_joined: true,
+                    dc_found: Some(true),
+                    dc_tcp_ok: Some(true),
+                    dc_address: Some(HostName("CANARY_DC.corp.local".into())),
+                }),
+            },
+        ],
+    };
+
+    let mut anon = Anonymizer::new();
+    anon.anonymize_report(&mut doc);
+    anon.anonymize_recording(&mut rec);
+
+    // IPv6 authority handling with and without scheme/port.
+    let anon_v6_port = anon.anonymize_url(&ipv6_proxy);
+    let anon_v6_bare = anon.anonymize_url(&ipv6_bare);
+    let anon_v6_ns_port = anon.anonymize_url(&ipv6_noscheme);
+    let anon_v6_ns_bare = anon.anonymize_url(&ipv6_noscheme_bare);
+    for u in [
+        &anon_v6_port,
+        &anon_v6_bare,
+        &anon_v6_ns_port,
+        &anon_v6_ns_bare,
+    ] {
+        assert!(!u.0.contains("2001:db8::1"), "IPv6 leaked in {}", u.0);
+    }
+    assert!(anon_v6_port.0.starts_with("http://[") && anon_v6_port.0.ends_with("]:8080"));
+    assert!(anon_v6_bare.0.starts_with("http://[") && anon_v6_bare.0.ends_with(']'));
+    assert!(anon_v6_ns_port.0.starts_with('[') && anon_v6_ns_port.0.ends_with("]:8080"));
+    assert!(anon_v6_ns_bare.0.starts_with('[') && anon_v6_ns_bare.0.ends_with(']'));
+
+    // Scheme-less proxy_url preserves port and anonymizes host consistently.
+    let anon_ns = anon.anonymize_url(&proxy_noscheme);
+    assert!(
+        anon_ns.0.ends_with(":8080") && !anon_ns.0.contains("://"),
+        "unexpected anonymized scheme-less proxy_url: {}",
+        anon_ns.0
+    );
+
+    let report_json = render_json(&doc).unwrap();
+    let report_html = render_html(&doc, true);
+    let report_txt = render_txt(&doc, true);
+    let rec_json = rec.to_json_pretty().unwrap();
+
+    for canary in [
+        "CANARY_PROXY",
+        "CANARY_PROXY_NOSCHEME",
+        "CANARY_BYPASS",
+        "CANARY_DC",
+    ] {
+        assert!(!report_json.contains(canary), "leaked in JSON: {canary}");
+        assert!(!report_html.contains(canary), "leaked in HTML: {canary}");
+        assert!(!report_txt.contains(canary), "leaked in TXT: {canary}");
+        assert!(!rec_json.contains(canary), "leaked in recording: {canary}");
+    }
+}
+
+#[test]
+fn preserves_only_exact_builtin_control_urls_and_anonymizes_custom_paths_and_queries() {
+    let mut anon = Anonymizer::new();
+
+    for builtin in [
+        "http://www.msftconnecttest.com/connecttest.txt",
+        "http://ipv6.msftconnecttest.com/connecttest.txt",
+        "https://ya.ru/",
+        "https://www.microsoft.com/",
+    ] {
+        let u = UrlValue(builtin.into());
+        assert_eq!(anon.anonymize_url(&u), u, "must preserve {builtin}");
+    }
+
+    let u_example = UrlValue("https://example.com/CANARY_SECRET?token=CANARY_TOKEN".into());
+    let u_msft_q =
+        UrlValue("http://www.msftconnecttest.com/connecttest.txt?user=CANARY_Q".into());
+    let u_ya_p = UrlValue("https://ya.ru/private/CANARY_P".into());
+
+    let t_example = TargetSpec::parse(&u_example.0).unwrap();
+    let t_msft_q = TargetSpec::parse(&u_msft_q.0).unwrap();
+    let t_ya_p = TargetSpec::parse(&u_ya_p.0).unwrap();
+
+    let mut cfg = DiagConfig::default_for(Scenario::Resource);
+    cfg.target = Some(t_example.clone());
+
+    let mut doc = ReportDocument::from_diagnosis(
+        "0.1.0",
+        OsMeta {
+            name: "Windows".into(),
+            version: "10.0.19045".into(),
+            arch: "x86_64".into(),
+        },
+        Scenario::Resource,
+        RunMode::Quick,
+        Some(t_example.clone()),
+        vec![],
+        vec![
+            CheckResult {
+                id: ResultId("c11_ex".into()),
+                check: CheckId::C11,
+                scope: Scope {
+                    target: Some(TargetId(u_example.0.clone())),
+                    ..Default::default()
+                },
+                path: PathInfo::default(),
+                started: Timestamp(0),
+                duration_ms: 1,
+                timeout_ms: 8000,
+                status: CheckStatus::Ok,
+                observation: Observation::Http {
+                    url: u_example.clone(),
+                    is_control_http: false,
+                    is_control_https: false,
+                    is_user_target: true,
+                    via_proxy: false,
+                    status_code: Some(200),
+                    control_match: None,
+                    redirect: false,
+                    tls_error: ns_model::TlsErrorKind::None,
+                    proxy_connect: ns_model::ProxyConnectKind::None,
+                    date_skew_s: None,
+                    location_header: Some(u_msft_q.clone()),
+                },
+                os_error: None,
+                depends_on: vec![],
+            },
+            CheckResult {
+                id: ResultId("c11_ya".into()),
+                check: CheckId::C11,
+                scope: Scope {
+                    target: Some(TargetId(u_ya_p.0.clone())),
+                    ..Default::default()
+                },
+                path: PathInfo::default(),
+                started: Timestamp(0),
+                duration_ms: 1,
+                timeout_ms: 8000,
+                status: CheckStatus::Ok,
+                observation: Observation::Http {
+                    url: u_ya_p.clone(),
+                    is_control_http: false,
+                    is_control_https: false,
+                    is_user_target: true,
+                    via_proxy: false,
+                    status_code: Some(200),
+                    control_match: None,
+                    redirect: false,
+                    tls_error: ns_model::TlsErrorKind::None,
+                    proxy_connect: ns_model::ProxyConnectKind::None,
+                    date_skew_s: None,
+                    location_header: None,
+                },
+                os_error: None,
+                depends_on: vec![],
+            },
+        ],
+        ns_model::DiagnosisReport {
+            status: OverallStatus::Confirmed,
+            reach: ns_model::ReachLevel::Resource,
+            adapter_reach: None,
+            hypotheses: vec![],
+            not_checked: vec![],
+            limitations: vec![],
+            policy_violations: 0,
+        },
+    );
+    doc.targets.push(t_msft_q.clone());
+    doc.targets.push(t_ya_p.clone());
+
+    let mut rec = RecordingFile {
+        schema_version: ns_platform::RECORD_SCHEMA_VERSION,
+        config: cfg,
+        cancelled_at_start: false,
+        cancelled: false,
+        entries: [u_example, u_msft_q, u_ya_p]
+            .into_iter()
+            .map(|u| RecordedEntry {
+                key: RequestKey::http_get(&HttpRequest {
+                    url: u,
+                    via_proxy: None,
+                    timeout_ms: 8000,
+                    attempt: 0,
+                }),
+                duration_ms: 1,
+                value: RecordedValue::HttpOutcome(HttpOutcome {
+                    status_code: Some(200),
+                    body: None,
+                    redirect: false,
+                    location_header: None,
+                    date_skew_s: None,
+                    tls_error: ns_model::TlsErrorKind::None,
+                    proxy_connect: ns_model::ProxyConnectKind::None,
+                    path_iface: None,
+                    local_ip: None,
+                    remote_ip: None,
+                }),
+            })
+            .collect(),
+    };
+
+    anon.anonymize_report(&mut doc);
+    anon.anonymize_recording(&mut rec);
+
+    for t in &doc.targets {
+        if let TargetSpec::Url { path, raw, .. } = t {
+            assert_ne!(path, "/CANARY_SECRET?token=CANARY_TOKEN");
+            assert_ne!(path, "/connecttest.txt?user=CANARY_Q");
+            assert_ne!(path, "/private/CANARY_P");
+            assert!(raw.0.ends_with(path), "raw={:?} path={:?}", raw.0, path);
+        }
+    }
+
+    let report_json = render_json(&doc).unwrap();
+    let report_html = render_html(&doc, true);
+    let report_txt = render_txt(&doc, true);
+    let rec_json = rec.to_json_pretty().unwrap();
+
+    for canary in ["CANARY_SECRET", "CANARY_TOKEN", "CANARY_Q", "CANARY_P"] {
+        assert!(!report_json.contains(canary), "leaked in JSON: {canary}");
+        assert!(!report_html.contains(canary), "leaked in HTML: {canary}");
+        assert!(!report_txt.contains(canary), "leaked in TXT: {canary}");
+        assert!(!rec_json.contains(canary), "leaked in recording: {canary}");
+    }
+}
+
+#[test]
+fn anonymized_corporate_ncsi_override_replays_to_same_confirmed_diagnosis() {
+    let mut orig = load_fixture_recording("T01");
+    let corp_url = "http://ncsi.CANARY_CORP.local/probe.txt";
+    let corp_body = "CANARY_CORP_OK";
+
+    for entry in &mut orig.entries {
+        if entry.key.op == "system_info" && entry.key.params == "ncsi_probe_override" {
+            entry.value = RecordedValue::SystemData(SystemData::NcsiProbeOverride {
+                url: Some(UrlValue(corp_url.into())),
+                expected_body: Some(corp_body.into()),
+            });
+        } else if entry.key.op == "http_get"
+            && entry.key.target.as_deref() == Some("http://www.msftconnecttest.com/connecttest.txt")
+        {
+            entry.key.target = Some(corp_url.into());
+            if let RecordedValue::HttpOutcome(http) = &mut entry.value {
+                http.body = Some(corp_body.into());
+            }
+        }
+    }
+
+    let mut anon = orig.clone();
+    Anonymizer::new().anonymize_recording(&mut anon);
+    let anon_json = anon.to_json_pretty().unwrap();
+    assert!(
+        !anon_json.contains("CANARY_CORP"),
+        "corporate NCSI URL leaked: {anon_json}"
+    );
+    assert!(
+        !anon_json.contains("CANARY_CORP_OK"),
+        "corporate NCSI body leaked: {anon_json}"
+    );
+
+    let replay_diagnose = |file: RecordingFile| {
+        let replay = Arc::new(ReplayPlatform::from_recording(file).unwrap());
+        let cfg = replay.config().clone();
+        let out = run_diagnostics(
+            Arc::clone(&replay),
+            &cfg,
+            CancellationToken::new(),
+            RunnerOptions::default(),
+            |_| {},
+        );
+        assert!(
+            replay.missing_keys().is_empty(),
+            "missing keys: {:?}",
+            replay.missing_keys()
+        );
+        analyze(
+            &out.results,
+            &cfg,
+            out.reach,
+            out.adapter_reach,
+            out.cancelled,
+            out.limitations,
+            out.policy_violations,
+        )
+    };
+
+    let diag_orig = replay_diagnose(orig);
+    let diag_anon = replay_diagnose(anon);
+    assert_eq!(diag_orig.status, OverallStatus::Confirmed);
+    assert_eq!(diag_anon.status, OverallStatus::Confirmed);
+    assert!(
+        !diag_orig
+            .hypotheses
+            .iter()
+            .any(|h| h.id == RuleId::H14 && h.state == HypothesisState::Active)
+    );
+    assert!(
+        !diag_anon
+            .hypotheses
+            .iter()
+            .any(|h| h.id == RuleId::H14 && h.state == HypothesisState::Active)
+    );
+}
+
+#[test]
+fn anonymized_mid_run_cancelled_recording_replays_cancelled() {
+    let mut orig = load_fixture_recording("T01");
+    orig.cancelled = true;
+    orig.entries.retain(|e| e.key.op != "http_get");
+
+    let mut anon = orig;
+    Anonymizer::new().anonymize_recording(&mut anon);
+
+    let replay = Arc::new(ReplayPlatform::from_recording(anon).unwrap());
+    let cfg = replay.config().clone();
+    let out = run_diagnostics(
+        Arc::clone(&replay),
+        &cfg,
+        CancellationToken::new(),
+        RunnerOptions::default(),
+        |_| {},
+    );
+    let diag = analyze(
+        &out.results,
+        &cfg,
+        out.reach,
+        out.adapter_reach,
+        out.cancelled,
+        out.limitations,
+        out.policy_violations,
+    );
+    assert!(out.cancelled);
+    assert_eq!(diag.status, OverallStatus::InsufficientData);
 }

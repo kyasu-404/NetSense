@@ -5,7 +5,7 @@ use ns_model::{
     AdapterKind, CheckResult, FilePath, HostName, Hypothesis, Luid, MacAddr, Observation, OsError,
     SensitiveIp, Ssid, TargetId, TargetSpec, UrlValue, UserName,
 };
-use ns_platform::{AdapterRecord, RecordedValue, RecordingFile, RequestKey, SystemData, url_host};
+use ns_platform::{AdapterRecord, RecordedValue, RecordingFile, RequestKey, SystemData};
 use serde::{Deserialize, Serialize};
 
 use crate::model::ReportDocument;
@@ -72,6 +72,36 @@ fn is_default_control_ip(ip: IpAddr) -> bool {
 fn is_default_control_host(host: &str) -> bool {
     let lower = host.trim_end_matches('.').to_ascii_lowercase();
     DEFAULT_CONTROL_HOSTS.contains(&lower.as_str())
+}
+
+fn split_http_url(raw: &str) -> Option<(&'static str, &str, &str)> {
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return None;
+    };
+    let (authority, path_part) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    Some((scheme, authority, path_part))
+}
+
+fn is_default_control_url(raw: &str) -> bool {
+    let Some((scheme, authority, path_part)) = split_http_url(raw) else {
+        return false;
+    };
+    let host = authority.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        (scheme, host.as_str(), path_part),
+        ("http", "www.msftconnecttest.com", "/connecttest.txt")
+            | ("http", "ipv6.msftconnecttest.com", "/connecttest.txt")
+            | ("https", "ya.ru", "" | "/")
+            | ("https", "www.microsoft.com", "" | "/")
+    )
 }
 
 fn is_preserved_ip(ip: IpAddr) -> bool {
@@ -314,44 +344,78 @@ impl Anonymizer {
         FilePath(label)
     }
 
-    pub fn anonymize_url(&mut self, url: &UrlValue) -> UrlValue {
-        if let Some(host) = url_host(&url.0)
-            && is_default_control_host(&host)
+    fn anonymize_authority(&mut self, authority: &str) -> String {
+        if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+            let anon_user = self.anonymize_user(&UserName(userinfo.to_owned())).0;
+            let anon_hp = self.anonymize_hostport(hostport);
+            return format!("{anon_user}@{anon_hp}");
+        }
+        self.anonymize_hostport(authority)
+    }
+
+    fn anonymize_hostport(&mut self, authority: &str) -> String {
+        if let Some(rest) = authority.strip_prefix('[')
+            && let Some((ip_str, after)) = rest.split_once(']')
+            && let Ok(ip) = ip_str.parse::<IpAddr>()
         {
+            let anon_ip = self.anonymize_ip(ip);
+            if after.is_empty() {
+                return format!("[{anon_ip}]");
+            }
+            if let Some(port_str) = after.strip_prefix(':')
+                && let Ok(port) = port_str.parse::<u16>()
+            {
+                return format!("[{anon_ip}]:{port}");
+            }
+            return format!(
+                "[{anon_ip}]{}",
+                self.anonymize_path(&FilePath(after.to_owned())).0
+            );
+        }
+        if authority.parse::<IpAddr>().is_ok() {
+            return self.anonymize_host(&HostName(authority.to_owned())).0;
+        }
+        if let Some((host, port_str)) = authority.rsplit_once(':')
+            && !host.is_empty()
+            && !host.contains(':')
+            && let Ok(port) = port_str.parse::<u16>()
+        {
+            let h = self.anonymize_host(&HostName(host.to_owned()));
+            return format!("{}:{}", h.0, port);
+        }
+        self.anonymize_host(&HostName(authority.to_owned())).0
+    }
+
+    pub fn anonymize_url(&mut self, url: &UrlValue) -> UrlValue {
+        if is_default_control_url(&url.0) {
             return url.clone();
         }
-        let (scheme, rest) = if let Some(r) = url.0.strip_prefix("https://") {
-            ("https://", r)
-        } else if let Some(r) = url.0.strip_prefix("http://") {
-            ("http://", r)
-        } else {
-            let p = self.anonymize_path(&FilePath(url.0.clone()));
-            self.record_replacement(ReplacementCategory::Url, &url.0, &p.0);
-            return UrlValue(p.0);
-        };
-        let (authority, path_part) = match rest.find(['/', '?', '#']) {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
-        let new_auth = if let Some(idx) = authority.rfind(':')
-            && let Ok(port) = authority[idx + 1..].parse::<u16>()
+        if let Some((scheme, authority, path_part)) = split_http_url(&url.0) {
+            let new_auth = self.anonymize_authority(authority);
+            let new_path = if path_part.is_empty() || path_part == "/" {
+                path_part.to_owned()
+            } else {
+                format!(
+                    "/{}",
+                    self.anonymize_path(&FilePath(path_part.to_owned())).0
+                )
+            };
+            let out = format!("{scheme}://{new_auth}{new_path}");
+            self.record_replacement(ReplacementCategory::Url, &url.0, &out);
+            return UrlValue(out);
+        }
+        if !url.0.contains("://")
+            && !url.0.contains(['/', '\\', '?', '#'])
+            && !url.0.chars().any(char::is_whitespace)
+            && !url.0.is_empty()
         {
-            let h = self.anonymize_host(&HostName(authority[..idx].to_owned()));
-            format!("{}:{}", h.0, port)
-        } else {
-            self.anonymize_host(&HostName(authority.to_owned())).0
-        };
-        let new_path = if path_part.is_empty() || path_part == "/" {
-            path_part.to_owned()
-        } else {
-            format!(
-                "/{}",
-                self.anonymize_path(&FilePath(path_part.to_owned())).0
-            )
-        };
-        let out = format!("{scheme}{new_auth}{new_path}");
-        self.record_replacement(ReplacementCategory::Url, &url.0, &out);
-        UrlValue(out)
+            let out = self.anonymize_authority(&url.0);
+            self.record_replacement(ReplacementCategory::Url, &url.0, &out);
+            return UrlValue(out);
+        }
+        let p = self.anonymize_path(&FilePath(url.0.clone()));
+        self.record_replacement(ReplacementCategory::Url, &url.0, &p.0);
+        UrlValue(p.0)
     }
 
     pub fn anonymize_target_spec(&mut self, tgt: &mut TargetSpec) {
@@ -361,9 +425,10 @@ impl Anonymizer {
             TargetSpec::Url {
                 host, raw, path, ..
             } => {
+                let is_ctrl_url = is_default_control_url(&raw.0);
                 let anon_raw = self.anonymize_url(raw);
                 *host = self.anonymize_host(host);
-                if !is_default_control_host(&host.0) && !path.is_empty() && path != "/" {
+                if !is_ctrl_url && !path.is_empty() && path != "/" {
                     *path = format!("/{}", self.anonymize_path(&FilePath(path.clone())).0);
                 }
                 *raw = anon_raw;
@@ -439,6 +504,9 @@ impl Anonymizer {
             .target
             .as_ref()
             .map(|t| TargetId(self.anonymize_target_id_str(&t.0)));
+        if let ns_model::Via::Proxy(p) = &mut r.scope.via {
+            p.0 = self.anonymize_url(&UrlValue(p.0.clone())).0;
+        }
         r.path.local = r.path.local.map(|ip| self.anonymize_sensitive_ip(ip));
         r.path.remote = r.path.remote.map(|ip| self.anonymize_sensitive_ip(ip));
         r.path.next_hop = r.path.next_hop.map(|ip| self.anonymize_sensitive_ip(ip));
@@ -599,6 +667,18 @@ impl Anonymizer {
             *u = self.anonymize_url(u);
         }
 
+        let (orig_ncsi_override_active, orig_ncsi_body) = rec
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.value {
+                RecordedValue::SystemData(SystemData::NcsiProbeOverride {
+                    url,
+                    expected_body: Some(b),
+                }) => Some((url.is_some(), Some(b.clone()))),
+                _ => None,
+            })
+            .unwrap_or((false, None));
+
         for entry in &mut rec.entries {
             self.anonymize_request_key(&mut entry.key);
             match &mut entry.value {
@@ -647,10 +727,21 @@ impl Anonymizer {
                         http.location_header.as_ref().map(|u| self.anonymize_url(u));
                     http.local_ip = http.local_ip.map(|ip| self.anonymize_sensitive_ip(ip));
                     http.remote_ip = http.remote_ip.map(|ip| self.anonymize_sensitive_ip(ip));
-                    if let Some(body) = &http.body
-                        && body.trim() != rec.config.control_http_expected_body
-                    {
-                        http.body = None;
+                    if let Some(body) = &http.body {
+                        let trimmed = body.trim();
+                        let matches_ncsi = orig_ncsi_body
+                            .as_deref()
+                            .is_some_and(|exp| trimmed == exp.trim());
+                        let matches_default = trimmed == rec.config.control_http_expected_body.trim();
+                        if orig_ncsi_override_active && matches_ncsi {
+                            http.body = Some("NCSI-BODY".to_owned());
+                        } else if matches_default {
+                            // Сохраняем эталонное тело встроенной контрольной HTTP-пробы.
+                        } else if matches_ncsi {
+                            http.body = Some("NCSI-BODY".to_owned());
+                        } else {
+                            http.body = None;
+                        }
                     }
                 }
                 RecordedValue::SystemData(data) => match data {
@@ -680,6 +771,9 @@ impl Anonymizer {
                     }
                     SystemData::Wifi { ssid, .. } => {
                         *ssid = ssid.as_ref().map(|s| self.anonymize_ssid(s));
+                    }
+                    SystemData::DomainController { dc_address, .. } => {
+                        *dc_address = dc_address.as_ref().map(|h| self.anonymize_host(h));
                     }
                     SystemData::NcsiProbeOverride { url, expected_body } => {
                         *url = url.as_ref().map(|u| self.anonymize_url(u));
