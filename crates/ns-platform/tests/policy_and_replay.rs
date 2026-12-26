@@ -10,7 +10,7 @@ use ns_platform::{
     EgressPolicy, HttpOutcome, HttpRequest, IcmpReply, IcmpRequest, Inventory, OpCtx, Platform,
     ProxyChoice, ProxyConfig, RECORD_SCHEMA_VERSION, RecordedEntry, RecordedValue, RecordingFile,
     ReplayError, ReplayPlatform, RequestKey, Route, SystemData, SystemQuery, TcpOutcome,
-    TcpRequest, proxy_bypass_matches,
+    TcpRequest, proxy_bypass_matches, proxy_host,
 };
 
 struct PanicIfCalledPlatform;
@@ -343,6 +343,19 @@ fn egress_policy_blocks_http_via_external_proxy_in_no_external_mode() {
     assert_eq!(blocked.unwrap_err().kind, OsErrorKind::PolicyBlocked);
     assert_eq!(blocking.blocked_calls().len(), 1);
 
+    assert_eq!(proxy_host("socks5://203.0.113.99:1080"), None);
+    let blocked_socks = blocking.http_get(
+        HttpRequest {
+            url: UrlValue("https://app.example.org/".into()),
+            via_proxy: Some(UrlValue("socks5://203.0.113.99:1080".into())),
+            timeout_ms: 500,
+            attempt: 0,
+        },
+        &cx,
+    );
+    assert_eq!(blocked_socks.unwrap_err().kind, OsErrorKind::PolicyBlocked);
+    assert_eq!(blocking.blocked_calls().len(), 2);
+
     let allowing = EgressPolicy::new(
         AllowHttpPlatform,
         true,
@@ -403,6 +416,7 @@ fn proxy_bypass_matches_local_wildcards_and_ports() {
     assert!(proxy_bypass_matches("http://127.0.0.1:9000/", &local));
     assert!(proxy_bypass_matches("[::1]", &local));
     assert!(proxy_bypass_matches("http://[::1]:8080/", &local));
+    assert!(!proxy_bypass_matches("https://[2001:4860:4860::8888]/", &local));
     assert!(!proxy_bypass_matches("app.example.org", &local));
     assert!(!proxy_bypass_matches("https://app.example.org/", &local));
 

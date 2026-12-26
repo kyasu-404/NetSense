@@ -287,55 +287,10 @@ pub fn url_host(url: &str) -> Option<String> {
 }
 
 pub fn proxy_host(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = if lower.starts_with("https://") {
-        &trimmed[8..]
-    } else if lower.starts_with("http://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    if hostport.is_empty() {
-        return None;
-    }
-    if let Some(b) = hostport.strip_prefix('[') {
-        let end = b.find(']')?;
-        let inner = &b[..end];
-        if inner.is_empty() {
-            return None;
-        }
-        let after = &b[end + 1..];
-        if let Some(port_str) = after.strip_prefix(':') {
-            if !port_str.is_empty() && port_str.parse::<u16>().is_err() {
-                return None;
-            }
-        } else if !after.is_empty() {
-            return None;
-        }
-        Some(inner.to_owned())
-    } else if hostport.parse::<IpAddr>().is_ok() {
-        Some(hostport.to_owned())
-    } else if let Some(idx) = hostport.rfind(':') {
-        let h = &hostport[..idx];
-        let port_str = &hostport[idx + 1..];
-        if h.is_empty()
-            || h.contains(':')
-            || (!port_str.is_empty() && port_str.parse::<u16>().is_err())
-        {
-            return None;
-        }
-        Some(h.to_owned())
-    } else {
-        Some(hostport.to_owned())
+    let (scheme, host, _port) = parse_endpoint_parts(raw, false)?;
+    match scheme.as_deref() {
+        None | Some("http") | Some("https") => Some(host),
+        _ => None,
     }
 }
 
@@ -448,7 +403,7 @@ pub fn proxy_bypass_matches(url: &str, bypass_list: &[String]) -> bool {
             continue;
         }
         if pat.eq_ignore_ascii_case("<local>") {
-            if !url_host.contains('.')
+            if (!url_host.contains('.') && !url_host.contains(':'))
                 || url_host == "localhost"
                 || url_host == "127.0.0.1"
                 || url_host == "::1"
