@@ -21,7 +21,7 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_CONNECTION_INFO,
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
     WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_OPTION_CONNECTION_INFO,
+    WINHTTP_OPTION_AUTOLOGON_POLICY, WINHTTP_OPTION_CONNECTION_INFO, WINHTTP_OPTION_CONTEXT_VALUE,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_PROXY_INFO, WINHTTP_PROXY_RESULT, WINHTTP_QUERY_DATE,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
     WinHttpCloseHandle, WinHttpConnect, WinHttpCreateProxyResolver, WinHttpFreeProxyResult,
@@ -420,6 +420,54 @@ pub fn parse_http_date_skew_s(date_header: &str, now_unix_s: i64) -> Option<i64>
     Some(server_unix_s - now_unix_s)
 }
 
+struct InFlightReadBuf {
+    buf: Option<Box<[u8]>>,
+    #[cfg(test)]
+    drop_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl InFlightReadBuf {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: Some(vec![0u8; len].into_boxed_slice()),
+            #[cfg(test)]
+            drop_flag: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_for_test(len: usize, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            buf: Some(vec![0u8; len].into_boxed_slice()),
+            drop_flag: Some(flag),
+        }
+    }
+
+    fn begin_read(&mut self) -> *mut u8 {
+        self.buf
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr())
+    }
+
+    fn take_completed(&mut self, bytes_read: Option<u32>) -> Option<Vec<u8>> {
+        let count = bytes_read? as usize;
+        let buf = self.buf.take()?;
+        let take_len = count.min(buf.len());
+        let mut data = Vec::from(buf);
+        data.truncate(take_len);
+        Some(data)
+    }
+}
+
+#[cfg(test)]
+impl Drop for InFlightReadBuf {
+    fn drop(&mut self) {
+        if let Some(flag) = self.drop_flag.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
 pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
     if cx.is_cancelled() {
         return Err(OsError::cancelled("http_get"));
@@ -439,6 +487,7 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
         headers_done: bool,
         data_avail: Option<u32>,
         bytes_read: Option<u32>,
+        read_buf: Option<InFlightReadBuf>,
         req_error: Option<u32>,
         sec_flags: u32,
         closed: bool,
@@ -602,7 +651,7 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
         lock: Mutex::new(HttpState::default()),
         cv: Condvar::new(),
     });
-    let _ = unsafe {
+    let cb_prev = unsafe {
         WinHttpSetStatusCallback(
             hrequest,
             Some(http_cb),
@@ -610,7 +659,37 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
             0,
         )
     };
+    if cb_prev.is_some_and(|f| f as usize == usize::MAX) {
+        let code = unsafe { GetLastError().0 as i32 };
+        let _ = unsafe { WinHttpCloseHandle(hrequest) };
+        let _ = unsafe { WinHttpCloseHandle(hconnect) };
+        let _ = unsafe { WinHttpCloseHandle(hsession) };
+        return Err(OsError::new(
+            "WinHttpSetStatusCallback",
+            code,
+            OsErrorKind::Other,
+        ));
+    }
     let ctx_raw = Arc::into_raw(Arc::clone(&ctx)) as usize;
+    if unsafe {
+        WinHttpSetOption(
+            Some(hrequest),
+            WINHTTP_OPTION_CONTEXT_VALUE,
+            Some(&ctx_raw.to_ne_bytes()),
+        )
+    }
+    .is_err()
+    {
+        let code = unsafe { GetLastError().0 as i32 };
+        // Context was never attached to hrequest, so reclaim ctx_raw immediately
+        // instead of waiting for HANDLE_CLOSING (which will observe dwcontext == 0).
+        unsafe { drop(Arc::from_raw(ctx_raw as *const HttpCtx)) };
+        let _ = unsafe { WinHttpSetStatusCallback(hrequest, None, 0, 0) };
+        let _ = unsafe { WinHttpCloseHandle(hrequest) };
+        let _ = unsafe { WinHttpCloseHandle(hconnect) };
+        let _ = unsafe { WinHttpCloseHandle(hsession) };
+        return Err(OsError::new("WinHttpSetOption", code, OsErrorKind::Other));
+    }
     let deadline = Instant::now() + timeout;
 
     let wait_cond = |pred: &dyn Fn(&HttpState) -> bool| -> bool {
@@ -789,36 +868,41 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
                     break;
                 }
                 let to_read = avail.min(4096);
-                let mut chunk = vec![0u8; to_read as usize];
-                {
+                let ptr = {
                     let mut st = ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.bytes_read = None;
-                }
-                if unsafe {
-                    WinHttpReadData(
-                        hrequest,
-                        chunk.as_mut_ptr().cast(),
-                        to_read,
-                        std::ptr::null_mut(),
-                    )
-                }
-                .is_err()
-                {
+                    let slot = st.read_buf.insert(InFlightReadBuf::new(to_read as usize));
+                    slot.begin_read()
+                };
+                if let Err(err) = unsafe {
+                    WinHttpReadData(hrequest, ptr.cast(), to_read, std::ptr::null_mut())
+                } {
+                    if err.code() != ERROR_IO_PENDING.to_hresult() {
+                        let mut st = ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.read_buf = None;
+                    }
                     break;
                 }
                 if !wait_cond(&|s| s.bytes_read.is_some()) {
+                    // Timeout, cancel, or REQUEST_ERROR: leave st.read_buf intact inside
+                    // HttpCtx so the heap buffer remains valid until HANDLE_CLOSING drops
+                    // Arc<HttpCtx>.
                     break;
                 }
-                let read = ctx
-                    .lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .bytes_read
-                    .unwrap_or(0) as usize;
-                if read == 0 {
+                let data = {
+                    let mut st = ctx.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let read = st.bytes_read;
+                    let taken = st.read_buf.as_mut().and_then(|b| b.take_completed(read));
+                    st.read_buf = None;
+                    taken
+                };
+                let Some(data) = data else {
+                    break;
+                };
+                if data.is_empty() {
                     break;
                 }
-                body_bytes.extend_from_slice(&chunk[..read.min(chunk.len())]);
+                body_bytes.extend_from_slice(&data);
                 if body_bytes.len() >= 4096 {
                     break;
                 }
@@ -860,3 +944,63 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
 }
 
 pub fn _unused_ip_check(_: IpAddr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn read_buf_stays_alive_across_timeout_until_handle_closing() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut slot = InFlightReadBuf::new_for_test(64, Arc::clone(&dropped));
+        let ptr = slot.begin_read();
+        assert!(!ptr.is_null());
+        // Simulate timeout/cancel: caller stops waiting without READ_COMPLETE.
+        assert!(slot.take_completed(None).is_none());
+        // Buffer MUST still be alive for WinHTTP until slot (owned by HttpCtx) drops at HANDLE_CLOSING.
+        assert!(slot.buf.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(slot);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn read_buf_returns_written_bytes_only_after_confirmed_completion() {
+        let mut slot = InFlightReadBuf::new(16);
+        let ptr = slot.begin_read();
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"OK!".as_ptr(), ptr, 3);
+        }
+        let data = slot.take_completed(Some(3)).expect("completed bytes");
+        assert_eq!(data, b"OK!");
+        // Buffer is released after confirmed completion.
+        assert!(slot.take_completed(Some(3)).is_none());
+        assert!(slot.begin_read().is_null());
+    }
+
+    #[test]
+    fn read_buf_clamps_oversized_completion_len() {
+        let mut slot = InFlightReadBuf::new(4);
+        let ptr = slot.begin_read();
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"ABCD".as_ptr(), ptr, 4);
+        }
+        let data = slot.take_completed(Some(99)).expect("completed bytes");
+        assert_eq!(data, b"ABCD");
+    }
+
+    #[test]
+    fn read_buf_pointer_remains_stable_across_move() {
+        let mut slot = InFlightReadBuf::new(16);
+        let ptr = slot.begin_read();
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(b"PIN".as_ptr(), ptr, 3);
+        }
+        let mut moved = slot;
+        let ptr_after = moved.buf.as_ref().expect("buf present").as_ptr();
+        assert_eq!(ptr as *const u8, ptr_after);
+        assert_eq!(moved.take_completed(Some(3)).as_deref(), Some(&b"PIN"[..]));
+    }
+}
