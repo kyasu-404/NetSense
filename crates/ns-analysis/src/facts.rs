@@ -212,6 +212,16 @@ fn matches_iface(selected: Option<Luid>, result: &CheckResult) -> bool {
     }
 }
 
+fn tcp_outcome_rank(outcome: TcpResultKind) -> u8 {
+    match outcome {
+        TcpResultKind::Ok => 5,
+        TcpResultKind::Refused => 4,
+        TcpResultKind::Denied => 3,
+        TcpResultKind::Timeout => 2,
+        TcpResultKind::Unreachable => 1,
+    }
+}
+
 /// Извлекает факты для выбранного адаптера (или системного пути, если `selected_adapter` = `None`).
 pub fn extract_facts(
     results: &[CheckResult],
@@ -248,6 +258,14 @@ pub fn extract_facts(
     let mut target_saw_dual = false;
     let mut control_route: Option<(bool, bool, bool, Option<bool>)> = None;
     let mut target_routes: Vec<(bool, bool, bool, Option<bool>)> = Vec::new();
+    let mut saw_proxy_cfg = false;
+    let mut saw_static_proxy = false;
+    let mut saw_static_proxy_bypass = false;
+    let mut saw_pac_skipped = false;
+    let mut saw_pac_applies_true = false;
+    let mut saw_pac_applies_false = false;
+    let mut saw_http_via_proxy = false;
+    let mut saw_task_http_direct = false;
     let mut sys_target_dns_ok = 0usize;
     let mut all_configured_dns_local = true;
     let mut saw_any_configured_dns = false;
@@ -376,15 +394,18 @@ pub fn extract_facts(
             }
             Observation::ProxyConfig {
                 proxy,
+                proxy_bypass,
                 winhttp_proxy,
                 proxy_required,
                 ..
             } => {
+                saw_proxy_cfg = true;
                 f.proxy_required = Tri::from_bool(*proxy_required);
                 if proxy.is_some() || winhttp_proxy.is_some() {
-                    f.proxy_applies = Tri::True;
-                } else if f.proxy_applies == Tri::Unknown {
-                    f.proxy_applies = Tri::False;
+                    saw_static_proxy = true;
+                    if !proxy_bypass.is_empty() {
+                        saw_static_proxy_bypass = true;
+                    }
                 }
             }
             Observation::ProxyResolution {
@@ -394,14 +415,12 @@ pub fn extract_facts(
                 ..
             } => {
                 if *skipped_no_external {
-                    if f.proxy_applies == Tri::Unknown {
-                        f.proxy_applies = Tri::Unknown;
-                    }
+                    saw_pac_skipped = true;
                 } else {
                     if *applies {
-                        f.proxy_applies = Tri::True;
-                    } else if f.proxy_applies == Tri::Unknown {
-                        f.proxy_applies = Tri::False;
+                        saw_pac_applies_true = true;
+                    } else {
+                        saw_pac_applies_false = true;
                     }
                     if *pac_error {
                         f.pac_error = Tri::True;
@@ -530,7 +549,9 @@ pub fn extract_facts(
                             Some(Family::V6) => target_saw_v6 = true,
                             None => target_saw_dual = true,
                         }
-                        if f.tgt_tcp != Some(TcpResultKind::Ok) {
+                        if f.tgt_tcp.is_none_or(|cur| {
+                            tcp_outcome_rank(*outcome) > tcp_outcome_rank(cur)
+                        }) {
                             f.tgt_tcp = Some(*outcome);
                             f.tgt_tcp_ok = Tri::from_bool(*outcome == TcpResultKind::Ok);
                         }
@@ -582,7 +603,7 @@ pub fn extract_facts(
                 let on_path = matches_iface(sel_luid, r);
                 if on_path {
                     if *via_proxy {
-                        f.proxy_applies = Tri::True;
+                        saw_http_via_proxy = true;
                         f.proxy_connect = *proxy_connect;
                         if let Some(code) = status_code {
                             f.proxy_status = Some(*code);
@@ -590,9 +611,11 @@ pub fn extract_facts(
                                 f.proxy_path_ok = Tri::True;
                             }
                         }
+                    } else if *is_user_target {
+                        saw_task_http_direct = true;
                     }
                     if *status_code == Some(407) {
-                        f.proxy_applies = Tri::True;
+                        saw_http_via_proxy = true;
                         f.proxy_status = Some(407);
                     }
                     if *tls_error != TlsErrorKind::None || status_code.is_some() {
@@ -760,6 +783,20 @@ pub fn extract_facts(
             _ => {}
         }
     }
+
+    f.proxy_applies = if saw_http_via_proxy || saw_pac_applies_true {
+        Tri::True
+    } else if saw_static_proxy && saw_static_proxy_bypass && saw_task_http_direct {
+        Tri::False
+    } else if saw_static_proxy {
+        Tri::True
+    } else if saw_pac_skipped {
+        Tri::Unknown
+    } else if saw_pac_applies_false || saw_proxy_cfg {
+        Tri::False
+    } else {
+        Tri::Unknown
+    };
 
     if let Some((found, _, _, _)) = control_route {
         f.control_route_found = Tri::from_bool(found);

@@ -972,3 +972,195 @@ fn target_route_multi_addr_tcp_and_actual_http_family_facts() {
     assert_eq!(facts.v6_ok, Tri::True);
     assert_eq!(facts.family, None, "dual-stack target should yield family=None");
 }
+
+#[test]
+fn multi_address_target_tcp_failure_precedence_is_order_independent() {
+    use ns_analysis::extract_facts;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, Family, Observation, PathInfo, Scope, TargetId,
+        Timestamp,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Resource);
+    cfg.target = Some(TargetSpec::parse("https://dual.example/").unwrap());
+
+    let mk_tcp = |id: &str, ip: &str, fam: Family, outcome: TcpResultKind| CheckResult {
+        id: ResultId(id.into()),
+        check: CheckId::C10,
+        scope: Scope {
+            family: Some(fam),
+            target: Some(TargetId("https://dual.example/".into())),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface: Some(Luid(1)),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 5,
+        timeout_ms: 3000,
+        status: CheckStatus::Failed,
+        observation: Observation::Tcp {
+            target: SensitiveIp(ip.parse().unwrap()),
+            port: 443,
+            is_control: false,
+            is_user_target: true,
+            is_unc_445: false,
+            outcome,
+            rtt_ms: None,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+
+    let refused_first = vec![
+        mk_tcp("c10_target", "203.0.113.10", Family::V4, TcpResultKind::Refused),
+        mk_tcp("c10_target_1", "2001:db8::10", Family::V6, TcpResultKind::Timeout),
+    ];
+    let timeout_first = vec![
+        mk_tcp("c10_target", "2001:db8::10", Family::V6, TcpResultKind::Timeout),
+        mk_tcp("c10_target_1", "203.0.113.10", Family::V4, TcpResultKind::Refused),
+    ];
+
+    let (f1, _) = extract_facts(&refused_first, &cfg, false);
+    let (f2, _) = extract_facts(&timeout_first, &cfg, false);
+    assert_eq!(f1.tgt_tcp, Some(TcpResultKind::Refused));
+    assert_eq!(f2.tgt_tcp, Some(TcpResultKind::Refused));
+    assert_eq!(f1.tgt_tcp_ok, Tri::False);
+    assert_eq!(f2.tgt_tcp_ok, Tri::False);
+}
+
+#[test]
+fn pac_skipped_no_external_yields_unknown_proxy_applies() {
+    use ns_analysis::extract_facts;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, Observation, PathInfo, Scope, TargetId, Timestamp,
+        UrlValue,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Internet);
+    cfg.no_external = true;
+
+    let proxy_cfg = CheckResult {
+        id: ResultId("c07_cfg".into()),
+        check: CheckId::C07,
+        scope: Scope::default(),
+        path: PathInfo::default(),
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 5000,
+        status: CheckStatus::Ok,
+        observation: Observation::ProxyConfig {
+            auto_detect: true,
+            pac_url: Some(UrlValue("http://wpad.corp.local/wpad.dat".into())),
+            proxy: None,
+            proxy_port: None,
+            proxy_bypass: vec![],
+            winhttp_proxy: None,
+            proxy_required: false,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+    let pac_skipped = CheckResult {
+        id: ResultId("c07_pac".into()),
+        check: CheckId::C07,
+        scope: Scope {
+            target: Some(TargetId(
+                "http://www.msftconnecttest.com/connecttest.txt".into(),
+            )),
+            ..Default::default()
+        },
+        path: PathInfo::default(),
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 5000,
+        status: CheckStatus::NotRun,
+        observation: Observation::ProxyResolution {
+            applies: false,
+            proxy_url: None,
+            proxy_host: None,
+            proxy_port: None,
+            pac_error: false,
+            skipped_no_external: true,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+
+    let (f1, _) = extract_facts(&[proxy_cfg.clone(), pac_skipped.clone()], &cfg, false);
+    let (f2, _) = extract_facts(&[pac_skipped, proxy_cfg], &cfg, false);
+    assert_eq!(f1.proxy_applies, Tri::Unknown);
+    assert_eq!(f2.proxy_applies, Tri::Unknown);
+}
+
+#[test]
+fn static_proxy_bypassed_target_http_sets_proxy_applies_false() {
+    use ns_analysis::extract_facts;
+    use ns_model::{
+        CheckId, CheckResult, CheckStatus, HostName, Observation, PathInfo, Scope, TargetId,
+        Timestamp, UrlValue,
+    };
+
+    let mut cfg = DiagConfig::default_for(Scenario::Resource);
+    cfg.target = Some(TargetSpec::parse("https://app.corp.local/").unwrap());
+
+    let proxy_cfg = CheckResult {
+        id: ResultId("c07_cfg".into()),
+        check: CheckId::C07,
+        scope: Scope::default(),
+        path: PathInfo::default(),
+        started: Timestamp(0),
+        duration_ms: 0,
+        timeout_ms: 5000,
+        status: CheckStatus::Ok,
+        observation: Observation::ProxyConfig {
+            auto_detect: false,
+            pac_url: None,
+            proxy: Some(HostName("proxy.corp.local".into())),
+            proxy_port: Some(8080),
+            proxy_bypass: vec!["*.corp.local".into()],
+            winhttp_proxy: None,
+            proxy_required: false,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+    let target_http_direct = CheckResult {
+        id: ResultId("c11_target".into()),
+        check: CheckId::C11,
+        scope: Scope {
+            target: Some(TargetId("https://app.corp.local/".into())),
+            ..Default::default()
+        },
+        path: PathInfo {
+            iface: Some(Luid(1)),
+            ..Default::default()
+        },
+        started: Timestamp(0),
+        duration_ms: 5,
+        timeout_ms: 8000,
+        status: CheckStatus::Ok,
+        observation: Observation::Http {
+            url: UrlValue("https://app.corp.local/".into()),
+            is_control_http: false,
+            is_control_https: false,
+            is_user_target: true,
+            via_proxy: false,
+            status_code: Some(200),
+            control_match: None,
+            redirect: false,
+            tls_error: TlsErrorKind::None,
+            proxy_connect: ProxyConnectKind::None,
+            date_skew_s: Some(0),
+            location_header: None,
+        },
+        os_error: None,
+        depends_on: vec![],
+    };
+
+    let (f1, _) = extract_facts(&[proxy_cfg.clone(), target_http_direct.clone()], &cfg, false);
+    let (f2, _) = extract_facts(&[target_http_direct, proxy_cfg], &cfg, false);
+    assert_eq!(f1.proxy_applies, Tri::False);
+    assert_eq!(f2.proxy_applies, Tri::False);
+}

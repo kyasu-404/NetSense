@@ -573,11 +573,21 @@ fn merge_dns_outcomes(
     a_res: Result<ns_platform::DnsOutcome, OsError>,
     aaaa_res: Result<ns_platform::DnsOutcome, OsError>,
 ) -> (Result<ns_platform::DnsOutcome, OsError>, Option<Family>) {
+    let any_err_cancelled = matches!(&a_res, Err(e) if e.kind == OsErrorKind::Cancelled)
+        || matches!(&aaaa_res, Err(e) if e.kind == OsErrorKind::Cancelled);
     let (a_ok, aaaa_ok) = match (a_res, aaaa_res) {
         (Ok(a), Ok(aaaa)) => (Some(a), Some(aaaa)),
         (Ok(a), Err(_)) => (Some(a), None),
         (Err(_), Ok(aaaa)) => (None, Some(aaaa)),
-        (Err(e_a), Err(_)) => return (Err(e_a), None),
+        (Err(e_a), Err(e_aaaa)) => {
+            if e_a.kind == OsErrorKind::Cancelled {
+                return (Err(e_a), None);
+            }
+            if e_aaaa.kind == OsErrorKind::Cancelled {
+                return (Err(e_aaaa), None);
+            }
+            return (Err(e_a), None);
+        }
     };
 
     let mut addrs_v4 = Vec::new();
@@ -622,6 +632,13 @@ fn merge_dns_outcomes(
         .find(|o| o.outcome == DnsOutcomeKind::Resolved)
     {
         (DnsOutcomeKind::Resolved, o.rcode)
+    } else if any_err_cancelled
+        || [a_ok.as_ref(), aaaa_ok.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|o| o.outcome == DnsOutcomeKind::Cancelled)
+    {
+        (DnsOutcomeKind::Cancelled, None)
     } else {
         let first = a_ok
             .as_ref()
@@ -1983,5 +2000,34 @@ mod tests {
             Some(OsErrorKind::InvalidParam)
         );
         assert!(!plat.http_called.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn merge_dns_outcomes_preserves_cancelled_over_other_failures() {
+        let mk_out = |outcome: DnsOutcomeKind| DnsOutcome {
+            outcome,
+            rcode: None,
+            addrs: vec![],
+            path_iface: None,
+        };
+
+        let (res, fam) = merge_dns_outcomes(
+            Err(OsError::timeout("dns_a")),
+            Err(OsError::cancelled("dns_aaaa")),
+        );
+        assert_eq!(res.unwrap_err().kind, OsErrorKind::Cancelled);
+        assert_eq!(fam, None);
+
+        let (res, _) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Failed)),
+            Ok(mk_out(DnsOutcomeKind::Cancelled)),
+        );
+        assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Cancelled);
+
+        let (res, _) = merge_dns_outcomes(
+            Ok(mk_out(DnsOutcomeKind::Timeout)),
+            Err(OsError::cancelled("dns_aaaa")),
+        );
+        assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Cancelled);
     }
 }
