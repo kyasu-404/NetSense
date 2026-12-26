@@ -959,19 +959,19 @@ pub fn check_c10_tcp(
 }
 
 fn url_literal_or_hint_family(url: &str) -> Option<Family> {
-    if let Some(host) = ns_platform::url_host(url)
-        && let Ok(ip) = host.parse::<IpAddr>()
-    {
-        return Some(match ip {
-            IpAddr::V4(_) => Family::V4,
-            IpAddr::V6(_) => Family::V6,
-        });
+    if let Some(host) = ns_platform::url_host(url) {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Some(match ip {
+                IpAddr::V4(_) => Family::V4,
+                IpAddr::V6(_) => Family::V6,
+            });
+        }
+        let host_lower = host.to_ascii_lowercase();
+        if host_lower.starts_with("ipv6.") || host_lower.contains(".ipv6.") {
+            return Some(Family::V6);
+        }
     }
-    if url.contains("ipv6.") {
-        Some(Family::V6)
-    } else {
-        Some(Family::V4)
-    }
+    Some(Family::V4)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,7 +1032,9 @@ pub fn check_c11_http(
                 .or(scope.family);
             let control_match = if is_control_http {
                 match (out.status_code, out.body.as_deref(), expected_body) {
-                    (Some(200), Some(body), Some(exp)) if !out.redirect => Some(body.trim() == exp),
+                    (Some(200), Some(body), Some(exp)) if !out.redirect => {
+                        Some(body.trim() == exp.trim())
+                    }
                     _ => Some(false),
                 }
             } else {
@@ -2076,5 +2078,70 @@ mod tests {
         );
         assert_eq!(res.unwrap().outcome, DnsOutcomeKind::Resolved);
         assert_eq!(fam, None);
+    }
+
+    #[test]
+    fn url_family_hint_checks_host_only_not_path_or_query() {
+        assert_eq!(
+            url_literal_or_hint_family("http://example.com/ipv6.txt"),
+            Some(Family::V4)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("https://example.com/check?ref=ipv6.example.com"),
+            Some(Family::V4)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("http://myipv6.example.com/connecttest.txt"),
+            Some(Family::V4)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("http://ipv6.msftconnecttest.com/connecttest.txt"),
+            Some(Family::V6)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("http://IPV6.msftconnecttest.com/connecttest.txt"),
+            Some(Family::V6)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("http://probe.ipv6.corp.local/check"),
+            Some(Family::V6)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("http://[2001:db8::1]/ipv4.txt"),
+            Some(Family::V6)
+        );
+        assert_eq!(
+            url_literal_or_hint_family("http://1.1.1.1/ipv6.txt"),
+            Some(Family::V4)
+        );
+    }
+
+    #[test]
+    fn c11_control_http_trims_expected_body_with_registry_whitespace() {
+        let plat = HonestNonePathPlatform {
+            http_called: AtomicBool::new(false),
+        };
+        let cx = OpCtx::with_timeout(Duration::from_secs(5), CancellationToken::new());
+        let url = UrlValue("http://ncsi.corp.local/probe.txt".to_owned());
+
+        let res = check_c11_http(
+            "c11_ctrl_trim".into(),
+            &url,
+            None,
+            true,
+            false,
+            false,
+            Some("  ok \r\n"),
+            &plat,
+            &cx,
+        );
+        assert_eq!(res.status, CheckStatus::Ok);
+        assert!(matches!(
+            res.observation,
+            Observation::Http {
+                control_match: Some(true),
+                ..
+            }
+        ));
     }
 }

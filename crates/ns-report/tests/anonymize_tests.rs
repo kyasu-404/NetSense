@@ -815,6 +815,75 @@ fn anonymized_corporate_ncsi_override_replays_to_same_confirmed_diagnosis() {
 }
 
 #[test]
+fn anonymized_corporate_ncsi_override_with_whitespace_matches_original_diagnosis() {
+    let mut orig = load_fixture_recording("T01");
+    let corp_url = "http://ncsi.CANARY_CORP.local/probe.txt";
+    let reg_body_with_spaces = "  CANARY_CORP_OK \r\n";
+
+    for entry in &mut orig.entries {
+        if entry.key.op == "system_info" && entry.key.params == "ncsi_probe_override" {
+            entry.value = RecordedValue::SystemData(SystemData::NcsiProbeOverride {
+                url: Some(UrlValue(corp_url.into())),
+                expected_body: Some(reg_body_with_spaces.into()),
+            });
+        } else if entry.key.op == "http_get"
+            && entry.key.target.as_deref() == Some("http://www.msftconnecttest.com/connecttest.txt")
+        {
+            entry.key.target = Some(corp_url.into());
+            if let RecordedValue::HttpOutcome(http) = &mut entry.value {
+                http.body = Some("CANARY_CORP_OK".into());
+            }
+        }
+    }
+
+    let mut anon = orig.clone();
+    Anonymizer::new().anonymize_recording(&mut anon);
+
+    let replay_diagnose = |file: RecordingFile| {
+        let replay = Arc::new(ReplayPlatform::from_recording(file).unwrap());
+        let cfg = replay.config().clone();
+        let out = run_diagnostics(
+            Arc::clone(&replay),
+            &cfg,
+            CancellationToken::new(),
+            RunnerOptions::default(),
+            |_| {},
+        );
+        assert!(
+            replay.missing_keys().is_empty(),
+            "missing keys: {:?}",
+            replay.missing_keys()
+        );
+        analyze(
+            &out.results,
+            &cfg,
+            out.reach,
+            out.adapter_reach,
+            out.cancelled,
+            out.limitations,
+            out.policy_violations,
+        )
+    };
+
+    let diag_orig = replay_diagnose(orig);
+    let diag_anon = replay_diagnose(anon);
+    assert_eq!(diag_orig.status, OverallStatus::Confirmed);
+    assert_eq!(diag_anon.status, OverallStatus::Confirmed);
+    assert!(
+        !diag_orig
+            .hypotheses
+            .iter()
+            .any(|h| h.id == RuleId::H14 && h.state == HypothesisState::Active)
+    );
+    assert!(
+        !diag_anon
+            .hypotheses
+            .iter()
+            .any(|h| h.id == RuleId::H14 && h.state == HypothesisState::Active)
+    );
+}
+
+#[test]
 fn anonymized_mid_run_cancelled_recording_replays_cancelled() {
     let mut orig = load_fixture_recording("T01");
     orig.cancelled = true;

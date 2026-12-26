@@ -109,6 +109,31 @@ pub fn ip_and_scope_to_luid(
         .map(|a| a.luid)
 }
 
+fn dad_priority(state: ns_model::DadState) -> Option<u8> {
+    match state {
+        ns_model::DadState::Preferred => Some(0),
+        ns_model::DadState::Deprecated => Some(1),
+        ns_model::DadState::Other => Some(2),
+        ns_model::DadState::Tentative => Some(3),
+        ns_model::DadState::Duplicate | ns_model::DadState::Invalid => None,
+    }
+}
+
+fn pick_by_dad<T, F>(addresses: &[ns_platform::AddressEntry], mut extract: F) -> Option<T>
+where
+    F: FnMut(IpAddr) -> Option<T>,
+{
+    addresses
+        .iter()
+        .filter_map(|e| {
+            let prio = dad_priority(e.dad_state)?;
+            let val = extract(e.addr.0)?;
+            Some((prio, val))
+        })
+        .min_by_key(|(prio, _)| *prio)
+        .map(|(_, val)| val)
+}
+
 pub fn select_source_addr_for_target(
     adapters: &[ns_platform::AdapterRecord],
     source_iface: Option<ns_model::Luid>,
@@ -119,13 +144,41 @@ pub fn select_source_addr_for_target(
         if src.is_ipv4() != target.is_ipv4() || src.is_unspecified() {
             return None;
         }
+        match (src, target) {
+            (IpAddr::V6(src_v6), IpAddr::V6(dst_v6))
+                if src_v6.is_unicast_link_local() != dst_v6.is_unicast_link_local()
+                    || src_v6.is_multicast()
+                    || src_v6.is_loopback() != dst_v6.is_loopback() =>
+            {
+                return None;
+            }
+            (IpAddr::V4(src_v4), IpAddr::V4(dst_v4))
+                if src_v4.is_multicast() || src_v4.is_loopback() != dst_v4.is_loopback() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
         let adapter = match source_iface {
-            Some(luid) => adapters
-                .iter()
-                .find(|a| a.luid == luid && a.addresses.iter().any(|e| e.addr.0 == src))?,
+            Some(luid) => adapters.iter().find(|a| {
+                a.luid == luid
+                    && a.addresses
+                        .iter()
+                        .any(|e| e.addr.0 == src && dad_priority(e.dad_state).is_some())
+            })?,
             None => adapters
                 .iter()
-                .find(|a| a.addresses.iter().any(|e| e.addr.0 == src))?,
+                .filter_map(|a| {
+                    let prio = a
+                        .addresses
+                        .iter()
+                        .filter(|e| e.addr.0 == src)
+                        .filter_map(|e| dad_priority(e.dad_state))
+                        .min()?;
+                    Some((prio, a))
+                })
+                .min_by_key(|(prio, _)| *prio)
+                .map(|(_, a)| a)?,
         };
         let scope_id = match src {
             IpAddr::V6(v6) if v6.is_unicast_link_local() => adapter.if_index.0,
@@ -138,11 +191,11 @@ pub fn select_source_addr_for_target(
     let adapter = adapters.iter().find(|a| a.luid == luid)?;
     match target {
         IpAddr::V4(_) => {
-            let preferred = adapter.addresses.iter().find_map(|e| match e.addr.0 {
+            let preferred = pick_by_dad(&adapter.addresses, |ip| match ip {
                 IpAddr::V4(v4) if !v4.is_unspecified() && !v4.is_link_local() => Some(v4),
                 _ => None,
             });
-            let fallback = adapter.addresses.iter().find_map(|e| match e.addr.0 {
+            let fallback = pick_by_dad(&adapter.addresses, |ip| match ip {
                 IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
                 _ => None,
             });
@@ -150,16 +203,15 @@ pub fn select_source_addr_for_target(
                 .or(fallback)
                 .map(|v4| (IpAddr::V4(v4), 0, adapter.luid))
         }
-        IpAddr::V6(dst_v6) if dst_v6.is_unicast_link_local() => adapter
-            .addresses
-            .iter()
-            .find_map(|e| match e.addr.0 {
+        IpAddr::V6(dst_v6) if dst_v6.is_unicast_link_local() => {
+            pick_by_dad(&adapter.addresses, |ip| match ip {
                 IpAddr::V6(v6) if v6.is_unicast_link_local() => Some(v6),
                 _ => None,
             })
-            .map(|v6| (IpAddr::V6(v6), adapter.if_index.0, adapter.luid)),
+            .map(|v6| (IpAddr::V6(v6), adapter.if_index.0, adapter.luid))
+        }
         IpAddr::V6(_) => {
-            let global = adapter.addresses.iter().find_map(|e| match e.addr.0 {
+            let global = pick_by_dad(&adapter.addresses, |ip| match ip {
                 IpAddr::V6(v6)
                     if !v6.is_unspecified()
                         && !v6.is_loopback()
@@ -171,7 +223,7 @@ pub fn select_source_addr_for_target(
                 }
                 _ => None,
             });
-            let ula = adapter.addresses.iter().find_map(|e| match e.addr.0 {
+            let ula = pick_by_dad(&adapter.addresses, |ip| match ip {
                 IpAddr::V6(v6) if v6.is_unique_local() => Some(v6),
                 _ => None,
             });
@@ -414,6 +466,196 @@ mod tests {
         assert_eq!(
             sockaddr_to_ip_and_scope((&sin6 as *const SOCKADDR_IN6).cast::<SOCKADDR>(), 4),
             None
+        );
+    }
+
+    fn make_adapter_with_dad(luid: u64, if_idx: u32, addrs: &[(&str, DadState)]) -> AdapterRecord {
+        let mut a = make_adapter(luid, if_idx, &[]);
+        a.addresses = addrs
+            .iter()
+            .map(|(s, dad)| AddressEntry {
+                addr: SensitiveIp(s.parse().unwrap()),
+                prefix_len: 64,
+                dad_state: *dad,
+            })
+            .collect();
+        a
+    }
+
+    #[test]
+    fn select_source_rejects_explicit_src_scope_mismatch() {
+        let adapters = vec![make_adapter(
+            1,
+            10,
+            &["fe80::10", "2001:db8::10", "fd00::10"],
+        )];
+        let ll_dst: IpAddr = "fe80::1".parse().unwrap();
+        let glob_dst: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let ula_dst: IpAddr = "fd00::1".parse().unwrap();
+
+        assert_eq!(
+            select_source_addr_for_target(
+                &adapters,
+                Some(Luid(1)),
+                Some("fe80::10".parse().unwrap()),
+                glob_dst
+            ),
+            None
+        );
+        assert_eq!(
+            select_source_addr_for_target(
+                &adapters,
+                Some(Luid(1)),
+                Some("fe80::10".parse().unwrap()),
+                ula_dst
+            ),
+            None
+        );
+        assert_eq!(
+            select_source_addr_for_target(
+                &adapters,
+                Some(Luid(1)),
+                Some("2001:db8::10".parse().unwrap()),
+                ll_dst
+            ),
+            None
+        );
+        assert_eq!(
+            select_source_addr_for_target(
+                &adapters,
+                Some(Luid(1)),
+                Some("fd00::10".parse().unwrap()),
+                ll_dst
+            ),
+            None
+        );
+        assert_eq!(
+            select_source_addr_for_target(
+                &adapters,
+                Some(Luid(1)),
+                Some("2001:db8::10".parse().unwrap()),
+                glob_dst
+            ),
+            Some(("2001:db8::10".parse().unwrap(), 0, Luid(1)))
+        );
+        assert_eq!(
+            select_source_addr_for_target(
+                &adapters,
+                Some(Luid(1)),
+                Some("fe80::10".parse().unwrap()),
+                ll_dst
+            ),
+            Some(("fe80::10".parse().unwrap(), 10, Luid(1)))
+        );
+    }
+
+    #[test]
+    fn select_source_prioritizes_preferred_dad_state_and_skips_duplicate_or_invalid() {
+        let v4_dst: IpAddr = "1.1.1.1".parse().unwrap();
+        let v6_glob_dst: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        let v6_ll_dst: IpAddr = "fe80::1".parse().unwrap();
+
+        let v4_mixed = vec![make_adapter_with_dad(
+            1,
+            10,
+            &[
+                ("192.168.1.5", DadState::Deprecated),
+                ("192.168.1.6", DadState::Preferred),
+            ],
+        )];
+        assert_eq!(
+            select_source_addr_for_target(&v4_mixed, Some(Luid(1)), None, v4_dst),
+            Some(("192.168.1.6".parse().unwrap(), 0, Luid(1)))
+        );
+
+        let v4_dup_and_apipa = vec![make_adapter_with_dad(
+            2,
+            11,
+            &[
+                ("192.168.1.5", DadState::Duplicate),
+                ("169.254.10.2", DadState::Preferred),
+            ],
+        )];
+        assert_eq!(
+            select_source_addr_for_target(&v4_dup_and_apipa, Some(Luid(2)), None, v4_dst),
+            Some(("169.254.10.2".parse().unwrap(), 0, Luid(2)))
+        );
+
+        let v4_only_dup = vec![make_adapter_with_dad(
+            3,
+            12,
+            &[("192.168.1.5", DadState::Duplicate)],
+        )];
+        assert_eq!(
+            select_source_addr_for_target(&v4_only_dup, Some(Luid(3)), None, v4_dst),
+            None
+        );
+
+        let v6_mixed = vec![make_adapter_with_dad(
+            4,
+            13,
+            &[
+                ("2001:db8::1", DadState::Deprecated),
+                ("2001:db8::2", DadState::Tentative),
+                ("2001:db8::3", DadState::Preferred),
+                ("fe80::1", DadState::Deprecated),
+                ("fe80::2", DadState::Preferred),
+            ],
+        )];
+        assert_eq!(
+            select_source_addr_for_target(&v6_mixed, Some(Luid(4)), None, v6_glob_dst),
+            Some(("2001:db8::3".parse().unwrap(), 0, Luid(4)))
+        );
+        assert_eq!(
+            select_source_addr_for_target(&v6_mixed, Some(Luid(4)), None, v6_ll_dst),
+            Some(("fe80::2".parse().unwrap(), 13, Luid(4)))
+        );
+
+        let v6_dup_glob_pref_ula = vec![make_adapter_with_dad(
+            5,
+            14,
+            &[
+                ("2001:db8::1", DadState::Duplicate),
+                ("fd00::10", DadState::Preferred),
+            ],
+        )];
+        assert_eq!(
+            select_source_addr_for_target(&v6_dup_glob_pref_ula, Some(Luid(5)), None, v6_glob_dst),
+            Some(("fd00::10".parse().unwrap(), 0, Luid(5)))
+        );
+
+        let v6_only_deprecated = vec![make_adapter_with_dad(
+            6,
+            15,
+            &[("2001:db8::9", DadState::Deprecated)],
+        )];
+        assert_eq!(
+            select_source_addr_for_target(&v6_only_deprecated, Some(Luid(6)), None, v6_glob_dst),
+            Some(("2001:db8::9".parse().unwrap(), 0, Luid(6)))
+        );
+
+        let explicit_dup = vec![
+            make_adapter_with_dad(7, 16, &[("10.0.0.1", DadState::Duplicate)]),
+            make_adapter_with_dad(8, 17, &[("10.0.0.2", DadState::Deprecated)]),
+            make_adapter_with_dad(9, 18, &[("10.0.0.2", DadState::Preferred)]),
+        ];
+        assert_eq!(
+            select_source_addr_for_target(
+                &explicit_dup,
+                Some(Luid(7)),
+                Some("10.0.0.1".parse().unwrap()),
+                v4_dst
+            ),
+            None
+        );
+        assert_eq!(
+            select_source_addr_for_target(
+                &explicit_dup,
+                None,
+                Some("10.0.0.2".parse().unwrap()),
+                v4_dst
+            ),
+            Some(("10.0.0.2".parse().unwrap(), 0, Luid(9)))
         );
     }
 }

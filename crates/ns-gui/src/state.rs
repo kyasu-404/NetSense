@@ -319,24 +319,33 @@ impl NetSenseApp {
     pub fn save_settings(&mut self) {
         self.apply_settings_buffers();
         self.store.save();
-        self.append_https_validation_warning();
+        self.append_url_validation_warnings();
     }
 
     pub fn set_settings_directory(&mut self, dir: std::path::PathBuf) {
         self.apply_settings_buffers();
         self.store.set_directory(dir);
-        self.append_https_validation_warning();
+        self.append_url_validation_warnings();
     }
 
-    fn append_https_validation_warning(&mut self) {
-        let (_, rejected) = self.store.validate_control_https_urls();
-        if rejected.is_empty() {
+    fn append_url_validation_warnings(&mut self) {
+        let mut warnings = Vec::new();
+        if let (_, Some(rejected_http)) = self.store.validate_control_http_url() {
+            warnings.push(format!(
+                "Отклонён некорректный контрольный HTTP URL (требуется http:// или https://): {rejected_http}"
+            ));
+        }
+        let (_, rejected_https) = self.store.validate_control_https_urls();
+        if !rejected_https.is_empty() {
+            warnings.push(format!(
+                "Отклонены некорректные контрольные HTTPS URL (требуется https://): {}",
+                rejected_https.join(", ")
+            ));
+        }
+        if warnings.is_empty() {
             return;
         }
-        let warn = format!(
-            "Отклонены некорректные контрольные HTTPS URL (требуется https://): {}",
-            rejected.join(", ")
-        );
+        let warn = warnings.join("\n");
         self.store.notice = Some(match self.store.notice.take() {
             Some(existing) if !existing.is_empty() => format!("{existing}\n{warn}"),
             _ => warn,

@@ -15,9 +15,9 @@ use ns_checks::{
     default_control_ipv6, filter_real_adapters,
 };
 use ns_model::{
-    CheckId, CheckResult, CheckStatus, DiagConfig, DnsOutcomeKind, HostName, Luid, MsgKey,
+    CheckId, CheckResult, CheckStatus, DiagConfig, DnsOutcomeKind, Family, HostName, Luid, MsgKey,
     Observation, OsError, PathInfo, ReachLevel, ResultId, RunMode, Scenario, Scope, SensitiveIp,
-    TargetId, TargetSpec, TcpResultKind, Timestamp, UrlValue,
+    TargetId, TargetSpec, TcpResultKind, Timestamp, UrlValue, Via,
 };
 use ns_platform::{
     CancellationToken, EgressPolicy, NonCancellablePool, OpCtx, Platform, SystemData, SystemQuery,
@@ -46,20 +46,99 @@ pub struct RunOutput {
     pub policy_violations: u32,
 }
 
-fn run_guarded<F: FnOnce() -> CheckResult>(id: String, check: CheckId, f: F) -> CheckResult {
-    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| CheckResult {
+fn panic_result(id: String, check: CheckId, scope: Scope, api: &'static str) -> CheckResult {
+    CheckResult {
         id: ResultId(id),
         check,
-        scope: Scope::default(),
+        scope,
         path: PathInfo::default(),
         started: Timestamp(0),
         duration_ms: 0,
         timeout_ms: 0,
         status: CheckStatus::Unavailable,
         observation: Observation::None,
-        os_error: Some(OsError::panic_err("check_panic")),
+        os_error: Some(OsError::panic_err(api)),
         depends_on: vec![],
-    })
+    }
+}
+
+fn run_guarded<F: FnOnce() -> CheckResult>(id: String, check: CheckId, f: F) -> CheckResult {
+    catch_unwind(AssertUnwindSafe(f))
+        .unwrap_or_else(|_| panic_result(id, check, Scope::default(), "check_panic"))
+}
+
+fn batch_panic_fallback(
+    fallback_entries: &[(String, Scope)],
+    check: CheckId,
+    default_id: &'static str,
+    api: &'static str,
+) -> Vec<CheckResult> {
+    if fallback_entries.is_empty() {
+        vec![panic_result(
+            default_id.to_owned(),
+            check,
+            Scope::default(),
+            api,
+        )]
+    } else {
+        fallback_entries
+            .iter()
+            .map(|(id, scope)| panic_result(id.clone(), check, scope.clone(), api))
+            .collect()
+    }
+}
+
+struct BatchSpec<'a, F> {
+    run: F,
+    fallback: &'a [(String, Scope)],
+    check: CheckId,
+    default_id: &'static str,
+    panic_api: &'static str,
+}
+
+fn run_two_batches_guarded<F1, F2>(
+    sequential: bool,
+    first: BatchSpec<'_, F1>,
+    second: BatchSpec<'_, F2>,
+) -> (Vec<CheckResult>, Vec<CheckResult>)
+where
+    F1: FnOnce() -> Vec<CheckResult> + Send,
+    F2: FnOnce() -> Vec<CheckResult> + Send,
+{
+    let BatchSpec {
+        run: f1,
+        fallback: fb1,
+        check: c1,
+        default_id: id1,
+        panic_api: api1,
+    } = first;
+    let BatchSpec {
+        run: f2,
+        fallback: fb2,
+        check: c2,
+        default_id: id2,
+        panic_api: api2,
+    } = second;
+
+    if sequential {
+        let r1 = catch_unwind(AssertUnwindSafe(f1))
+            .unwrap_or_else(|_| batch_panic_fallback(fb1, c1, id1, api1));
+        let r2 = catch_unwind(AssertUnwindSafe(f2))
+            .unwrap_or_else(|_| batch_panic_fallback(fb2, c2, id2, api2));
+        (r1, r2)
+    } else {
+        std::thread::scope(|s| {
+            let h1 = s.spawn(f1);
+            let h2 = s.spawn(f2);
+            let r1 = h1
+                .join()
+                .unwrap_or_else(|_| batch_panic_fallback(fb1, c1, id1, api1));
+            let r2 = h2
+                .join()
+                .unwrap_or_else(|_| batch_panic_fallback(fb2, c2, id2, api2));
+            (r1, r2)
+        })
+    }
 }
 
 fn cancelled_result(id: String, check: CheckId) -> CheckResult {
@@ -566,6 +645,39 @@ where
         shuffle_deterministic(&mut ip_tcp_tasks, seed ^ 0x5A5A_A5A5);
     }
 
+    let dns_fallback: Vec<(String, Scope)> = dns_tasks
+        .iter()
+        .map(|(id, name, _)| {
+            (
+                id.clone(),
+                Scope {
+                    iface: config.selected_adapter,
+                    family: None,
+                    target: Some(TargetId(name.0.clone())),
+                    via: Via::Direct,
+                },
+            )
+        })
+        .collect();
+    let ip_tcp_fallback: Vec<(String, Scope)> = ip_tcp_tasks
+        .iter()
+        .map(|(id, ip, _, _, _, _, tid)| {
+            let family = match ip.0 {
+                IpAddr::V4(_) => Family::V4,
+                IpAddr::V6(_) => Family::V6,
+            };
+            (
+                id.clone(),
+                Scope {
+                    iface: config.selected_adapter,
+                    family: Some(family),
+                    target: Some(tid.clone()),
+                    via: Via::Direct,
+                },
+            )
+        })
+        .collect();
+
     let run_dns_batch = || {
         run_parallel_bounded(dns_tasks, 8, is_replay, |(id, name, is_target)| {
             run_guarded(id.clone(), CheckId::C08, || {
@@ -604,17 +716,23 @@ where
         )
     };
 
-    let (dns_results, ip_tcp_results) = if is_replay {
-        (run_dns_batch(), run_ip_tcp_batch())
-    } else {
-        std::thread::scope(|s| {
-            let h_dns = s.spawn(run_dns_batch);
-            let h_tcp = s.spawn(run_ip_tcp_batch);
-            let r_dns = h_dns.join().unwrap_or_default();
-            let r_tcp = h_tcp.join().unwrap_or_default();
-            (r_dns, r_tcp)
-        })
-    };
+    let (dns_results, ip_tcp_results) = run_two_batches_guarded(
+        is_replay,
+        BatchSpec {
+            run: run_dns_batch,
+            fallback: &dns_fallback,
+            check: CheckId::C08,
+            default_id: "c08_batch",
+            panic_api: "dns_batch_panic",
+        },
+        BatchSpec {
+            run: run_ip_tcp_batch,
+            fallback: &ip_tcp_fallback,
+            check: CheckId::C10,
+            default_id: "c10_batch",
+            panic_api: "tcp_batch_panic",
+        },
+    );
 
     for r in dns_results {
         if let Observation::DnsSystem {
@@ -1419,5 +1537,128 @@ where
         limitations,
         cancelled: cancel.is_cancelled() || platform.replay_cancelled(),
         policy_violations: policy.blocked_calls().len() as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ns_model::OsErrorKind;
+
+    #[test]
+    fn batch_thread_panic_outside_run_guarded_emits_unavailable_panic_results() {
+        let dns_fallback = vec![
+            (
+                "c08_ctrl_0".to_owned(),
+                Scope {
+                    iface: Some(Luid(1)),
+                    family: None,
+                    target: Some(TargetId("example.com".to_owned())),
+                    via: Via::Direct,
+                },
+            ),
+            (
+                "c08_ctrl_1".to_owned(),
+                Scope {
+                    iface: Some(Luid(1)),
+                    family: None,
+                    target: Some(TargetId("ya.ru".to_owned())),
+                    via: Via::Direct,
+                },
+            ),
+        ];
+        let tcp_fallback = vec![(
+            "c10_v4_0".to_owned(),
+            Scope {
+                iface: Some(Luid(1)),
+                family: Some(Family::V4),
+                target: Some(TargetId("1.1.1.1:443".to_owned())),
+                via: Via::Direct,
+            },
+        )];
+        let tcp_ok = CheckResult {
+            id: ResultId("c10_v4_0".to_owned()),
+            check: CheckId::C10,
+            scope: tcp_fallback[0].1.clone(),
+            path: PathInfo::default(),
+            started: Timestamp(0),
+            duration_ms: 5,
+            timeout_ms: 3000,
+            status: CheckStatus::Ok,
+            observation: Observation::None,
+            os_error: None,
+            depends_on: vec![],
+        };
+
+        let (dns_res, tcp_res) = run_two_batches_guarded(
+            false,
+            BatchSpec {
+                run: || -> Vec<CheckResult> { panic!("unexpected batch panic") },
+                fallback: &dns_fallback,
+                check: CheckId::C08,
+                default_id: "c08_batch",
+                panic_api: "dns_batch_panic",
+            },
+            BatchSpec {
+                run: || vec![tcp_ok.clone()],
+                fallback: &tcp_fallback,
+                check: CheckId::C10,
+                default_id: "c10_batch",
+                panic_api: "tcp_batch_panic",
+            },
+        );
+
+        assert_eq!(dns_res.len(), 2);
+        for (res, (expected_id, expected_scope)) in dns_res.iter().zip(&dns_fallback) {
+            assert_eq!(res.id, ResultId(expected_id.clone()));
+            assert_eq!(res.check, CheckId::C08);
+            assert_eq!(&res.scope, expected_scope);
+            assert_eq!(res.status, CheckStatus::Unavailable);
+            assert_eq!(res.observation, Observation::None);
+            let err = res.os_error.as_ref().expect("panic os_error");
+            assert_eq!(err.kind, OsErrorKind::Panic);
+            assert_eq!(err.api, "dns_batch_panic");
+        }
+        assert_eq!(tcp_res.len(), 1);
+        assert_eq!(tcp_res[0].status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn batch_panic_with_empty_fallback_and_sequential_mode_emits_default_panic_result() {
+        let (first, second) = run_two_batches_guarded(
+            true,
+            BatchSpec {
+                run: || -> Vec<CheckResult> { panic!("seq panic 1") },
+                fallback: &[],
+                check: CheckId::C08,
+                default_id: "c08_batch",
+                panic_api: "dns_batch_panic",
+            },
+            BatchSpec {
+                run: || -> Vec<CheckResult> { panic!("seq panic 2") },
+                fallback: &[],
+                check: CheckId::C10,
+                default_id: "c10_batch",
+                panic_api: "tcp_batch_panic",
+            },
+        );
+
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, ResultId("c08_batch".to_owned()));
+        assert_eq!(first[0].check, CheckId::C08);
+        assert_eq!(first[0].status, CheckStatus::Unavailable);
+        assert_eq!(
+            first[0].os_error.as_ref().map(|e| e.kind),
+            Some(OsErrorKind::Panic)
+        );
+
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, ResultId("c10_batch".to_owned()));
+        assert_eq!(second[0].check, CheckId::C10);
+        assert_eq!(second[0].status, CheckStatus::Unavailable);
+        assert_eq!(
+            second[0].os_error.as_ref().map(|e| e.kind),
+            Some(OsErrorKind::Panic)
+        );
     }
 }

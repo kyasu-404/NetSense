@@ -1486,6 +1486,34 @@ fn mixed_local_and_external_dns_does_not_let_h08_suppress_h09() {
 }
 
 #[test]
+fn unspecified_dns_servers_are_not_treated_as_external() {
+    use ns_analysis::extract_facts;
+
+    let cfg = DiagConfig::default_for(Scenario::Internet);
+
+    for servers in [
+        vec!["0.0.0.0"],
+        vec!["::"],
+        vec!["0.0.0.0", "8.8.8.8"],
+        vec!["::", "1.1.1.1"],
+    ] {
+        let c01 = mk_adapter_result(
+            "c01_adapters",
+            "192.168.1.10",
+            24,
+            ns_model::DadState::Preferred,
+            vec!["192.168.1.1"],
+            servers.clone(),
+        );
+        let (facts, _) = extract_facts(&[c01], &cfg, false);
+        assert!(
+            !facts.all_dns_servers_external,
+            "unspecified DNS in {servers:?} must not be classified as external"
+        );
+    }
+}
+
+#[test]
 fn hypotheses_receive_distinct_rule_specific_evidence_contradictions_and_missing() {
     use ns_analysis::analyze;
     use ns_model::{

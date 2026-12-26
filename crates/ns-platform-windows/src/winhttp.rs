@@ -495,6 +495,41 @@ impl Drop for InFlightReadBuf {
     }
 }
 
+fn u32_as_aligned_bytes(val: &u32) -> &[u8] {
+    // SAFETY: `u32` has no padding or uninitialized bytes and is aligned to
+    // `align_of::<u32>()`, satisfying WinHTTP's `DWORD*` option buffer alignment.
+    unsafe {
+        std::slice::from_raw_parts((val as *const u32).cast::<u8>(), std::mem::size_of::<u32>())
+    }
+}
+
+fn usize_as_aligned_bytes(val: &usize) -> &[u8] {
+    // SAFETY: `usize` has no padding or uninitialized bytes and is aligned to
+    // `align_of::<usize>()`, satisfying WinHTTP's `DWORD_PTR*` option buffer alignment.
+    unsafe {
+        std::slice::from_raw_parts(
+            (val as *const usize).cast::<u8>(),
+            std::mem::size_of::<usize>(),
+        )
+    }
+}
+
+fn attach_context_or_cleanup<E>(
+    ctx_raw: usize,
+    set_option: impl FnOnce(&[u8]) -> Result<(), E>,
+    clear_callback: impl FnOnce(),
+    reclaim_ctx: impl FnOnce(usize),
+) -> Result<(), E> {
+    if let Err(err) = set_option(usize_as_aligned_bytes(&ctx_raw)) {
+        // Detach callback first so no notification (including HANDLE_CLOSING)
+        // can run against ctx_raw while we reclaim it.
+        clear_callback();
+        reclaim_ctx(ctx_raw);
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
     if cx.is_cancelled() {
         return Err(OsError::cancelled("http_get"));
@@ -662,7 +697,7 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
         WinHttpSetOption(
             Some(hrequest),
             WINHTTP_OPTION_DISABLE_FEATURE,
-            Some(&disable_mask.to_ne_bytes()),
+            Some(u32_as_aligned_bytes(&disable_mask)),
         )
     };
     let autologon: u32 = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
@@ -670,7 +705,7 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
         WinHttpSetOption(
             Some(hrequest),
             WINHTTP_OPTION_AUTOLOGON_POLICY,
-            Some(&autologon.to_ne_bytes()),
+            Some(u32_as_aligned_bytes(&autologon)),
         )
     };
 
@@ -698,20 +733,19 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
         ));
     }
     let ctx_raw = Arc::into_raw(Arc::clone(&ctx)) as usize;
-    if unsafe {
-        WinHttpSetOption(
-            Some(hrequest),
-            WINHTTP_OPTION_CONTEXT_VALUE,
-            Some(&ctx_raw.to_ne_bytes()),
-        )
-    }
-    .is_err()
-    {
-        let code = unsafe { GetLastError().0 as i32 };
-        // Context was never attached to hrequest, so reclaim ctx_raw immediately
-        // instead of waiting for HANDLE_CLOSING (which will observe dwcontext == 0).
-        unsafe { drop(Arc::from_raw(ctx_raw as *const HttpCtx)) };
-        let _ = unsafe { WinHttpSetStatusCallback(hrequest, None, 0, 0) };
+    if let Err(code) = attach_context_or_cleanup(
+        ctx_raw,
+        |buf| {
+            unsafe { WinHttpSetOption(Some(hrequest), WINHTTP_OPTION_CONTEXT_VALUE, Some(buf)) }
+                .map_err(|_| unsafe { GetLastError().0 as i32 })
+        },
+        || {
+            let _ = unsafe { WinHttpSetStatusCallback(hrequest, None, 0, 0) };
+        },
+        |raw| {
+            unsafe { drop(Arc::from_raw(raw as *const HttpCtx)) };
+        },
+    ) {
         let _ = unsafe { WinHttpCloseHandle(hrequest) };
         let _ = unsafe { WinHttpCloseHandle(hconnect) };
         let _ = unsafe { WinHttpCloseHandle(hsession) };
@@ -1030,5 +1064,60 @@ mod tests {
         let ptr_after = moved.buf.expect("buf present").as_ptr().cast::<u8>();
         assert_eq!(ptr as *const u8, ptr_after);
         assert_eq!(moved.take_completed(Some(3)).as_deref(), Some(&b"PIN"[..]));
+    }
+
+    #[test]
+    fn attach_context_clears_callback_before_reclaiming_and_uses_aligned_buffer() {
+        let ctx_raw: usize = 0x1234_5678usize;
+        let events = std::cell::RefCell::new(Vec::new());
+        let reclaimed = std::cell::Cell::new(None);
+
+        let res = attach_context_or_cleanup(
+            ctx_raw,
+            |buf| {
+                events.borrow_mut().push("set_option");
+                assert_eq!(buf.len(), std::mem::size_of::<usize>());
+                assert_eq!(
+                    (buf.as_ptr() as usize) % std::mem::align_of::<usize>(),
+                    0,
+                    "WINHTTP_OPTION_CONTEXT_VALUE buffer must be aligned to usize"
+                );
+                assert_eq!(buf, ctx_raw.to_ne_bytes());
+                Err(87i32)
+            },
+            || events.borrow_mut().push("clear_callback"),
+            |raw| {
+                events.borrow_mut().push("reclaim_ctx");
+                reclaimed.set(Some(raw));
+            },
+        );
+
+        assert_eq!(res, Err(87));
+        assert_eq!(reclaimed.get(), Some(ctx_raw));
+        assert_eq!(
+            events.into_inner(),
+            vec!["set_option", "clear_callback", "reclaim_ctx"]
+        );
+    }
+
+    #[test]
+    fn attach_context_success_does_not_clear_callback_or_reclaim() {
+        let ctx_raw: usize = 0xDEAD_BEEFusize;
+        let events = std::cell::RefCell::new(Vec::new());
+
+        let res: Result<(), i32> = attach_context_or_cleanup(
+            ctx_raw,
+            |buf| {
+                events.borrow_mut().push("set_option");
+                assert_eq!((buf.as_ptr() as usize) % std::mem::align_of::<usize>(), 0);
+                assert_eq!(buf, ctx_raw.to_ne_bytes());
+                Ok(())
+            },
+            || events.borrow_mut().push("clear_callback"),
+            |_| events.borrow_mut().push("reclaim_ctx"),
+        );
+
+        assert_eq!(res, Ok(()));
+        assert_eq!(events.into_inner(), vec!["set_option"]);
     }
 }

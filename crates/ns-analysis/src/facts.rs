@@ -1078,8 +1078,9 @@ fn ip_in_prefix(addr: IpAddr, net: IpAddr, prefix_len: u8) -> bool {
 }
 
 fn is_local_dns_server(ip: IpAddr, adapter: &AdapterObs) -> bool {
-    is_private_ip(ip)
-        || (!ip.is_unspecified() && adapter.gateways.iter().any(|g| g.0 == ip))
+    ip.is_unspecified()
+        || is_private_ip(ip)
+        || adapter.gateways.iter().any(|g| g.0 == ip)
         || adapter.addresses.iter().any(|e| {
             !e.addr.0.is_unspecified()
                 && e.prefix_len > 0

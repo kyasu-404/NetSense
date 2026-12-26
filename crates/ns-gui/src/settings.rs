@@ -238,7 +238,14 @@ impl SettingsStore {
         }
         if let Some(ptr) = &self.pointer_file {
             if self.path == self.exe_default_path {
-                let _ = std::fs::remove_file(ptr);
+                if let Err(e) = std::fs::remove_file(ptr)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.notice = Some(format!(
+                        "Настройки сохранены: {}, но не удалось сбросить сохранённый путь к папке ({e}).",
+                        self.path.display()
+                    ));
+                }
             } else {
                 if let Some(parent) = ptr.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -252,6 +259,21 @@ impl SettingsStore {
             }
         }
         true
+    }
+
+    pub fn validate_control_http_url(&self) -> (Option<UrlValue>, Option<String>) {
+        let trimmed = self.settings.control_http_url.trim();
+        if trimmed.is_empty() {
+            return (None, None);
+        }
+        match TargetSpec::parse(trimmed) {
+            Ok(TargetSpec::Url {
+                scheme: HttpScheme::Http | HttpScheme::Https,
+                raw,
+                ..
+            }) => (Some(raw), None),
+            _ => (None, Some(trimmed.to_owned())),
+        }
     }
 
     pub fn validate_control_https_urls(&self) -> (Vec<UrlValue>, Vec<String>) {
@@ -325,13 +347,7 @@ impl SettingsStore {
             cfg.dns_names = dns;
         }
 
-        let http_url = self.settings.control_http_url.trim();
-        if let Ok(TargetSpec::Url {
-            scheme: HttpScheme::Http | HttpScheme::Https,
-            raw,
-            ..
-        }) = TargetSpec::parse(http_url)
-        {
+        if let (Some(raw), None) = self.validate_control_http_url() {
             cfg.control_http_url = raw;
         }
 
@@ -510,6 +526,78 @@ mod tests {
         let notice = store.notice.as_deref().unwrap_or("");
         assert!(!notice.is_empty());
         assert!(notice.contains("Не удалось записать настройки"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_directory_to_exe_dir_reports_non_not_found_pointer_removal_error() {
+        let root = std::env::temp_dir().join(format!("netsense_ptr_rm_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("exe_dir");
+        let pointer_as_dir = root.join("appdata").join("settings_location.txt");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        // Make pointer_file a directory so std::fs::remove_file fails with a non-NotFound error.
+        std::fs::create_dir_all(&pointer_as_dir).unwrap();
+
+        let exe_cfg = exe_dir.join("netsense.json");
+        let mut store =
+            SettingsStore::load_with_paths(exe_cfg.clone(), Some(pointer_as_dir.clone()), None);
+        assert!(store.set_directory(exe_dir.clone()));
+
+        let notice = store.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("не удалось"),
+            "expected pointer removal error in notice, got: {notice:?}"
+        );
+        assert!(crate::views::settings_view::is_warning_notice(
+            notice,
+            store.read_only
+        ));
+
+        // When pointer_file does not exist (NotFound), returning to exe_dir succeeds quietly.
+        std::fs::remove_dir(&pointer_as_dir).unwrap();
+        assert!(store.set_directory(exe_dir));
+        let clean_notice = store.notice.as_deref().unwrap_or("");
+        assert!(
+            !clean_notice.contains("не удалось"),
+            "NotFound removal should not produce warning: {clean_notice:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gui_save_settings_warns_on_invalid_control_http_url() {
+        let root =
+            std::env::temp_dir().join(format!("netsense_gui_http_warn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = SettingsStore::load_from_path(root.join("netsense.json"));
+        let mut app = crate::state::NetSenseApp::new(store, None, "test".to_owned());
+        app.store.settings.control_http_url = "ftp://bad.example/probe".to_owned();
+        app.save_settings();
+
+        let notice = app.store.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("Отклонён некорректный контрольный HTTP URL")
+                && notice.contains("ftp://bad.example/probe"),
+            "expected invalid control_http_url warning in notice, got: {notice:?}"
+        );
+        assert!(
+            crate::views::settings_view::is_warning_notice(notice, app.store.read_only),
+            "invalid control_http_url notice must trigger warning tone: {notice:?}"
+        );
+
+        // Valid HTTP URL produces no warning:
+        app.store.settings.control_http_url = "http://probe.example/ok".to_owned();
+        app.save_settings();
+        let ok_notice = app.store.notice.as_deref().unwrap_or("");
+        assert!(
+            !crate::views::settings_view::is_warning_notice(ok_notice, app.store.read_only),
+            "valid control_http_url should not warn: {ok_notice:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

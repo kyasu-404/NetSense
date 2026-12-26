@@ -8,6 +8,16 @@ use crate::settings::AppSettings;
 use crate::state::NetSenseApp;
 use crate::theme::{Palette, ThemeMode};
 
+pub(crate) fn is_warning_notice(notice: &str, read_only: bool) -> bool {
+    let lower = notice.to_lowercase();
+    read_only
+        || lower.contains("не удалось")
+        || lower.contains("ошибка")
+        || lower.contains("отклонен")
+        || lower.contains("отклонён")
+        || lower.contains("повреждён")
+}
+
 pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
     egui::CentralPanel::default()
         .frame(Frame::new().fill(pal.bg).inner_margin(Margin::same(16)))
@@ -24,12 +34,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                 ui.add_space(8.0);
 
                 if let Some(notice) = &app.store.notice {
-                    let lower = notice.to_lowercase();
-                    let is_warn = app.store.read_only
-                        || lower.contains("не удалось")
-                        || lower.contains("ошибка")
-                        || lower.contains("отклонен")
-                        || lower.contains("повреждён");
+                    let is_warn = is_warning_notice(notice, app.store.read_only);
                     let tone = if is_warn {
                         StatusTone::Warn
                     } else {
