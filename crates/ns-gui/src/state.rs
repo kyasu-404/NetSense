@@ -316,6 +316,33 @@ impl NetSenseApp {
         self.store.settings.control_https_urls = split_csv(&self.settings_https_buf);
     }
 
+    pub fn save_settings(&mut self) {
+        self.apply_settings_buffers();
+        self.store.save();
+        self.append_https_validation_warning();
+    }
+
+    pub fn set_settings_directory(&mut self, dir: std::path::PathBuf) {
+        self.apply_settings_buffers();
+        self.store.set_directory(dir);
+        self.append_https_validation_warning();
+    }
+
+    fn append_https_validation_warning(&mut self) {
+        let (_, rejected) = self.store.validate_control_https_urls();
+        if rejected.is_empty() {
+            return;
+        }
+        let warn = format!(
+            "Отклонены некорректные контрольные HTTPS URL (требуется https://): {}",
+            rejected.join(", ")
+        );
+        self.store.notice = Some(match self.store.notice.take() {
+            Some(existing) if !existing.is_empty() => format!("{existing}\n{warn}"),
+            _ => warn,
+        });
+    }
+
     pub fn set_theme(&mut self, ctx: &egui::Context, mode: crate::theme::ThemeMode) {
         self.store.settings.theme = mode;
         apply_theme_mode(ctx, mode);

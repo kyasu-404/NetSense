@@ -16,7 +16,7 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                 ui.label(RichText::new("Настройки").size(20.0).strong().color(pal.ink));
                 ui.label(
                     RichText::new(
-                        "Настройки приложения хранятся в netsense.json рядом с EXE. Сетевые параметры Windows не изменяются.",
+                        "Настройки по умолчанию хранятся в netsense.json рядом с EXE (портативный режим). При выборе другой папки путь к ней запоминается между запусками. Сетевые параметры Windows не изменяются.",
                     )
                     .size(13.0)
                     .color(pal.muted),
@@ -24,13 +24,17 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                 ui.add_space(8.0);
 
                 if let Some(notice) = &app.store.notice {
-                    let tone = if app.store.read_only {
+                    let is_warn = app.store.read_only
+                        || notice.contains("Отклонены")
+                        || notice.contains("повреждён")
+                        || notice.contains("не удалось");
+                    let tone = if is_warn {
                         StatusTone::Warn
                     } else {
                         StatusTone::Info
                     };
                     callout(ui, pal, tone, |ui| {
-                        ui.label(RichText::new(notice).color(if app.store.read_only {
+                        ui.label(RichText::new(notice).color(if is_warn {
                             pal.warn
                         } else {
                             pal.info
@@ -188,14 +192,12 @@ pub fn show(app: &mut NetSenseApp, ui: &mut Ui, pal: &Palette) {
                             pal.accent,
                             [180.0, 34.0],
                         ) {
-                            app.apply_settings_buffers();
-                            app.store.save();
+                            app.save_settings();
                         }
                         if secondary_button(ui, pal, "Выбрать папку…", [150.0, 34.0])
                             && let Some(dir) = rfd::FileDialog::new().pick_folder()
                         {
-                            app.apply_settings_buffers();
-                            app.store.set_directory(dir);
+                            app.set_settings_directory(dir);
                         }
                         if secondary_button(ui, pal, "Сбросить по умолчанию", [180.0, 34.0]) {
                             app.store.settings = AppSettings {

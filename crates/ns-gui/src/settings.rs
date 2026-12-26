@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use ns_model::{
-    DiagConfig, HostName, Luid, PhaseBudgets, RunMode, Scenario, SensitiveIp, TargetSpec, UrlValue,
+    DiagConfig, HostName, HttpScheme, Luid, PhaseBudgets, RunMode, Scenario, SensitiveIp,
+    TargetSpec, UrlValue,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,24 +63,98 @@ pub struct SettingsStore {
     pub path: PathBuf,
     pub read_only: bool,
     pub notice: Option<String>,
+    exe_default_path: PathBuf,
+    pointer_file: Option<PathBuf>,
+    fallback_path: Option<PathBuf>,
+}
+
+fn default_appdata_netsense_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA")
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()))
+            .map(|base| PathBuf::from(base).join("NetSense"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .map(|base| base.join("netsense"))
+    }
 }
 
 impl SettingsStore {
     pub fn load_default() -> Self {
-        let path = std::env::current_exe()
+        let exe_settings_path = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("netsense.json")))
             .unwrap_or_else(|| PathBuf::from("netsense.json"));
-        Self::load_from_path(path)
+        let appdata = default_appdata_netsense_dir();
+        let pointer_file = appdata.as_ref().map(|d| d.join("settings_location.txt"));
+        let fallback_path = appdata.map(|d| d.join("netsense.json"));
+        Self::load_with_paths(exe_settings_path, pointer_file, fallback_path)
     }
 
+    pub fn load_with_paths(
+        exe_settings_path: PathBuf,
+        pointer_file: Option<PathBuf>,
+        fallback_settings_path: Option<PathBuf>,
+    ) -> Self {
+        let chosen_path = pointer_file
+            .as_ref()
+            .filter(|ptr| ptr.exists())
+            .and_then(|ptr| std::fs::read_to_string(ptr).ok())
+            .map(|raw| raw.trim().to_owned())
+            .filter(|trimmed| !trimmed.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| {
+                if exe_settings_path.exists() {
+                    Some(exe_settings_path.clone())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                fallback_settings_path
+                    .as_ref()
+                    .filter(|fb| fb.exists())
+                    .cloned()
+            })
+            .unwrap_or_else(|| exe_settings_path.clone());
+
+        Self::load_file_into_store(
+            chosen_path,
+            exe_settings_path,
+            pointer_file,
+            fallback_settings_path,
+        )
+    }
+
+    #[cfg(test)]
     pub fn load_from_path(path: PathBuf) -> Self {
+        Self::load_file_into_store(path.clone(), path, None, None)
+    }
+
+    fn load_file_into_store(
+        path: PathBuf,
+        exe_default_path: PathBuf,
+        pointer_file: Option<PathBuf>,
+        fallback_path: Option<PathBuf>,
+    ) -> Self {
         if !path.exists() {
             return Self {
                 settings: AppSettings::default(),
                 path,
                 read_only: false,
                 notice: None,
+                exe_default_path,
+                pointer_file,
+                fallback_path,
             };
         }
         match std::fs::read_to_string(&path) {
@@ -89,6 +164,9 @@ impl SettingsStore {
                     path,
                     read_only: false,
                     notice: None,
+                    exe_default_path,
+                    pointer_file,
+                    fallback_path,
                 },
                 Err(e) => Self {
                     settings: AppSettings::default(),
@@ -97,6 +175,9 @@ impl SettingsStore {
                     notice: Some(format!(
                         "Файл настроек повреждён ({e}). Загружены значения по умолчанию."
                     )),
+                    exe_default_path,
+                    pointer_file,
+                    fallback_path,
                 },
             },
             Err(e) => Self {
@@ -106,6 +187,9 @@ impl SettingsStore {
                 notice: Some(format!(
                     "Не удалось прочитать файл настроек ({e}). Работа в памяти."
                 )),
+                exe_default_path,
+                pointer_file,
+                fallback_path,
             },
         }
     }
@@ -126,9 +210,17 @@ impl SettingsStore {
             }
             Err(e) => {
                 self.read_only = true;
-                self.notice = Some(format!(
-                    "Не удалось записать настройки ({e}). Настройки сохраняются только в памяти — выберите другую папку."
-                ));
+                self.notice = Some(
+                    if self.path == self.exe_default_path && self.fallback_path.is_some() {
+                        format!(
+                            "Не удалось записать настройки ({e}). Папка с программой недоступна для записи — выберите другую папку через «Выбрать папку…»."
+                        )
+                    } else {
+                        format!(
+                            "Не удалось записать настройки ({e}). Настройки сохраняются только в памяти — выберите другую папку."
+                        )
+                    },
+                );
                 false
             }
         }
@@ -137,7 +229,45 @@ impl SettingsStore {
     pub fn set_directory(&mut self, dir: PathBuf) -> bool {
         self.path = dir.join("netsense.json");
         self.read_only = false;
-        self.save()
+        if !self.save() {
+            return false;
+        }
+        if let Some(ptr) = &self.pointer_file {
+            if self.path == self.exe_default_path {
+                let _ = std::fs::remove_file(ptr);
+            } else {
+                if let Some(parent) = ptr.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(ptr, self.path.to_string_lossy().as_ref()) {
+                    self.notice = Some(format!(
+                        "Настройки сохранены: {}, но не удалось запомнить путь к папке ({e}).",
+                        self.path.display()
+                    ));
+                }
+            }
+        }
+        true
+    }
+
+    pub fn validate_control_https_urls(&self) -> (Vec<UrlValue>, Vec<String>) {
+        let mut valid = Vec::new();
+        let mut rejected = Vec::new();
+        for entry in &self.settings.control_https_urls {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match TargetSpec::parse(trimmed) {
+                Ok(TargetSpec::Url {
+                    scheme: HttpScheme::Https,
+                    raw,
+                    ..
+                }) => valid.push(raw),
+                _ => rejected.push(trimmed.to_owned()),
+            }
+        }
+        (valid, rejected)
     }
 
     pub fn to_diag_config(
@@ -192,22 +322,159 @@ impl SettingsStore {
         }
 
         let http_url = self.settings.control_http_url.trim();
-        if http_url.starts_with("http://") || http_url.starts_with("https://") {
-            cfg.control_http_url = UrlValue(http_url.to_owned());
+        if let Ok(TargetSpec::Url {
+            scheme: HttpScheme::Http | HttpScheme::Https,
+            raw,
+            ..
+        }) = TargetSpec::parse(http_url)
+        {
+            cfg.control_http_url = raw;
         }
 
-        let https: Vec<UrlValue> = self
-            .settings
-            .control_https_urls
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
-            .map(|s| UrlValue(s.to_owned()))
-            .collect();
+        let (https, _) = self.validate_control_https_urls();
         if !https.is_empty() {
             cfg.control_https_urls = https;
         }
 
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_diag_config_rejects_http_scheme_for_control_https_urls() {
+        let mut store = SettingsStore::load_from_path(PathBuf::from("nonexistent.json"));
+        store.settings.control_https_urls = vec![
+            "http://insecure.example/".to_owned(),
+            "https://valid.example/".to_owned(),
+            "ftp://bad.example/".to_owned(),
+        ];
+        let cfg = store.to_diag_config(Scenario::Internet, RunMode::Quick, None, None, false);
+        assert_eq!(
+            cfg.control_https_urls,
+            vec![UrlValue("https://valid.example/".to_owned())]
+        );
+    }
+
+    #[test]
+    fn to_diag_config_falls_back_to_default_https_when_only_http_given() {
+        let mut store = SettingsStore::load_from_path(PathBuf::from("nonexistent.json"));
+        store.settings.control_https_urls = vec!["http://only-plain-http.example/".to_owned()];
+        let cfg = store.to_diag_config(Scenario::Internet, RunMode::Quick, None, None, false);
+        assert!(cfg
+            .control_https_urls
+            .iter()
+            .all(|u| u.0.starts_with("https://")));
+        assert!(!cfg.control_https_urls.is_empty());
+    }
+
+    #[test]
+    fn custom_settings_directory_persists_across_restart() {
+        let root = std::env::temp_dir().join(format!("netsense_dir_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("exe_dir");
+        let custom_dir = root.join("custom_dir");
+        let appdata_dir = root.join("appdata");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let exe_cfg = exe_dir.join("netsense.json");
+        let pointer = appdata_dir.join("settings_location.txt");
+        let fallback = appdata_dir.join("netsense.json");
+
+        let mut store = SettingsStore::load_with_paths(
+            exe_cfg.clone(),
+            Some(pointer.clone()),
+            Some(fallback.clone()),
+        );
+        store.settings.no_external = true;
+        assert!(store.set_directory(custom_dir.clone()));
+        assert_eq!(store.path, custom_dir.join("netsense.json"));
+
+        // Simulated restart:
+        let reloaded = SettingsStore::load_with_paths(exe_cfg.clone(), Some(pointer.clone()), Some(fallback.clone()));
+        assert_eq!(reloaded.path, custom_dir.join("netsense.json"));
+        assert!(reloaded.settings.no_external);
+
+        // Returning to exe_dir removes pointer_file cleanly:
+        let mut back = reloaded;
+        assert!(back.set_directory(exe_dir));
+        assert_eq!(back.path, exe_cfg);
+        assert!(!pointer.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_with_paths_uses_fallback_when_pointer_and_exe_missing() {
+        let root = std::env::temp_dir().join(format!("netsense_fallback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let exe_dir = root.join("exe_dir");
+        let appdata_dir = root.join("appdata");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&appdata_dir).unwrap();
+
+        let exe_cfg = exe_dir.join("netsense.json");
+        let pointer = appdata_dir.join("settings_location.txt");
+        let fallback = appdata_dir.join("netsense.json");
+
+        let fb_settings = AppSettings {
+            anonymize_default: true,
+            ..AppSettings::default()
+        };
+        std::fs::write(&fallback, serde_json::to_string(&fb_settings).unwrap()).unwrap();
+
+        let loaded = SettingsStore::load_with_paths(exe_cfg, Some(pointer), Some(fallback.clone()));
+        assert_eq!(loaded.path, fallback);
+        assert!(loaded.settings.anonymize_default);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_control_https_urls_rejects_credentials_and_malformed_and_checks_http_url() {
+        let mut store = SettingsStore::load_from_path(PathBuf::from("nonexistent.json"));
+        store.settings.control_https_urls = vec![
+            "https://user:pass@secret.example/".to_owned(),
+            "https://".to_owned(),
+            "not a url".to_owned(),
+            "https://ok.example/path".to_owned(),
+        ];
+        store.settings.control_http_url = "ftp://invalid.example/".to_owned();
+
+        let (valid, rejected) = store.validate_control_https_urls();
+        assert_eq!(valid, vec![UrlValue("https://ok.example/path".to_owned())]);
+        assert_eq!(
+            rejected,
+            vec![
+                "https://user:pass@secret.example/".to_owned(),
+                "https://".to_owned(),
+                "not a url".to_owned(),
+            ]
+        );
+
+        let cfg = store.to_diag_config(Scenario::Internet, RunMode::Quick, None, None, false);
+        assert_eq!(cfg.control_https_urls, vec![UrlValue("https://ok.example/path".to_owned())]);
+        assert!(cfg.control_http_url.0.starts_with("http://"));
+    }
+
+    #[test]
+    fn gui_save_settings_shows_russian_warning_on_rejected_https_urls() {
+        let root = std::env::temp_dir().join(format!("netsense_gui_warn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let store = SettingsStore::load_from_path(root.join("netsense.json"));
+        let mut app = crate::state::NetSenseApp::new(store, None, "test".to_owned());
+        app.settings_https_buf = "http://plain.example/, https://good.example/".to_owned();
+        app.save_settings();
+
+        let notice = app.store.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("Отклонены некорректные контрольные HTTPS URL (требуется https://): http://plain.example/"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
