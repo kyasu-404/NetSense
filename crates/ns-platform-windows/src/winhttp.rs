@@ -35,7 +35,7 @@ use windows::Win32::Networking::WinSock::{SOCKADDR, SOCKADDR_STORAGE};
 use windows::core::PCWSTR;
 
 use crate::helpers::{
-    ip_to_luid_from_adapters, sockaddr_to_ip, to_wide_null, utf16_slice_to_string,
+    ip_and_scope_to_luid, sockaddr_to_ip_and_scope, to_wide_null, utf16_slice_to_string,
     wide_ptr_to_string,
 };
 use crate::inventory::collect_adapters;
@@ -773,20 +773,21 @@ pub fn http_get(req: HttpRequest, cx: &OpCtx) -> Result<HttpOutcome, OsError> {
     }
     .is_ok()
     {
-        let lip = sockaddr_to_ip(
+        let lip = sockaddr_to_ip_and_scope(
             &cinfo.LocalAddress as *const _ as *const SOCKADDR,
             std::mem::size_of::<SOCKADDR_STORAGE>() as i32,
         );
-        let rip = sockaddr_to_ip(
+        let rip = sockaddr_to_ip_and_scope(
             &cinfo.RemoteAddress as *const _ as *const SOCKADDR,
             std::mem::size_of::<SOCKADDR_STORAGE>() as i32,
-        );
-        if let Some(ip) = lip
+        )
+        .map(|(ip, _)| ip);
+        if let Some((ip, scope_id)) = lip
             && !ip.is_unspecified()
         {
             out.local_ip = Some(SensitiveIp(ip));
             if let Ok(adapters) = collect_adapters() {
-                out.path_iface = ip_to_luid_from_adapters(ip, &adapters);
+                out.path_iface = ip_and_scope_to_luid(ip, scope_id, &adapters);
             }
         }
         if let Some(ip) = rip

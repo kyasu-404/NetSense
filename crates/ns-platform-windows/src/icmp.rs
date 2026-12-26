@@ -1,14 +1,17 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ns_model::{OsError, OsErrorKind, SensitiveIp};
-use ns_platform::{IcmpReply, IcmpRequest, OpCtx};
+use ns_model::{Luid, OsError, OsErrorKind, SensitiveIp};
+use ns_platform::{AdapterRecord, IcmpReply, IcmpRequest, OpCtx};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::NetworkManagement::IpHelper::{
     ICMP_ECHO_REPLY, ICMPV6_ECHO_REPLY_LH, IP_FLAG_DF, IP_OPTION_INFORMATION, IP_PACKET_TOO_BIG,
     IP_SUCCESS, Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex,
 };
-use windows::Win32::Networking::WinSock::{AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6};
+use windows::Win32::Networking::WinSock::{
+    AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6, SOCKADDR_IN6_0,
+};
 
+use crate::helpers::select_source_addr_for_target;
 use crate::inventory::collect_adapters;
 
 pub fn icmp_echo(req: IcmpRequest, cx: &OpCtx) -> Result<IcmpReply, OsError> {
@@ -21,19 +24,22 @@ pub fn icmp_echo(req: IcmpRequest, cx: &OpCtx) -> Result<IcmpReply, OsError> {
     }
     let timeout_ms = (req.timeout_ms as u64).min(remaining_ms).max(50) as u32;
 
-    let resolved_src_ip = req.source_ip.map(|s| s.0).or_else(|| {
-        let iface = req.source_iface?;
-        let adapters = collect_adapters().ok()?;
-        let a = adapters.into_iter().find(|a| a.luid == iface)?;
-        a.addresses
-            .into_iter()
-            .find(|e| e.addr.0.is_ipv4() == req.target.0.is_ipv4() && !e.addr.0.is_unspecified())
-            .map(|e| e.addr.0)
-    });
+    let adapters = if req.source_iface.is_some() || req.source_ip.is_some() {
+        collect_adapters().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let bound = select_source_addr_for_target(
+        &adapters,
+        req.source_iface,
+        req.source_ip.map(|s| s.0),
+        req.target.0,
+    );
+    let confirmed_iface = bound.map(|(_, _, luid)| luid);
 
     match req.target.0 {
-        IpAddr::V4(dst) => icmp_v4(dst, resolved_src_ip, &req, timeout_ms),
-        IpAddr::V6(dst) => icmp_v6(dst, resolved_src_ip, &req, timeout_ms),
+        IpAddr::V4(dst) => icmp_v4(dst, bound, confirmed_iface, &req, timeout_ms),
+        IpAddr::V6(dst) => icmp_v6(dst, bound, confirmed_iface, &adapters, &req, timeout_ms),
     }
 }
 
@@ -41,7 +47,8 @@ const IP_TTL_EXPIRED_TRANSIT_U32: u32 = 11013;
 
 fn icmp_v4(
     dst: Ipv4Addr,
-    src_opt: Option<IpAddr>,
+    bound: Option<(IpAddr, u32, Luid)>,
+    confirmed_iface: Option<Luid>,
     req: &IcmpRequest,
     timeout_ms: u32,
 ) -> Result<IcmpReply, OsError> {
@@ -60,8 +67,8 @@ fn icmp_v4(
     let reply_size = (std::mem::size_of::<ICMP_ECHO_REPLY>() + payload_len + 64) as u32;
     let mut reply_buf = vec![0u8; reply_size as usize];
 
-    let src_u32 = match src_opt {
-        Some(IpAddr::V4(v4)) => u32::from_ne_bytes(v4.octets()),
+    let src_u32 = match bound {
+        Some((IpAddr::V4(v4), _, _)) => u32::from_ne_bytes(v4.octets()),
         _ => 0,
     };
     let dst_u32 = u32::from_ne_bytes(dst.octets());
@@ -113,7 +120,7 @@ fn icmp_v4(
             too_big,
             rtt_ms: (replied || ttl_expired).then_some(rep.RoundTripTime),
             responder: Some(responder),
-            path_iface: req.source_iface,
+            path_iface: confirmed_iface,
         });
     }
 
@@ -122,13 +129,15 @@ fn icmp_v4(
         too_big: last_err == IP_PACKET_TOO_BIG,
         rtt_ms: None,
         responder: None,
-        path_iface: req.source_iface,
+        path_iface: confirmed_iface,
     })
 }
 
 fn icmp_v6(
     dst: Ipv6Addr,
-    src_opt: Option<IpAddr>,
+    bound: Option<(IpAddr, u32, Luid)>,
+    confirmed_iface: Option<Luid>,
+    adapters: &[AdapterRecord],
     req: &IcmpRequest,
     timeout_ms: u32,
 ) -> Result<IcmpReply, OsError> {
@@ -140,9 +149,18 @@ fn icmp_v6(
     let reply_size = (std::mem::size_of::<ICMPV6_ECHO_REPLY_LH>() + payload_len + 64) as u32;
     let mut reply_buf = vec![0u8; reply_size as usize];
 
-    let src_v6 = match src_opt {
-        Some(IpAddr::V6(v6)) => v6,
-        _ => Ipv6Addr::UNSPECIFIED,
+    let (src_v6, src_scope_id) = match bound {
+        Some((IpAddr::V6(v6), scope_id, _)) => (v6, scope_id),
+        _ => (Ipv6Addr::UNSPECIFIED, 0),
+    };
+    let dst_scope_id = if dst.is_unicast_link_local() {
+        confirmed_iface
+            .or(req.source_iface)
+            .and_then(|luid| adapters.iter().find(|a| a.luid == luid))
+            .map(|a| a.if_index.0)
+            .unwrap_or(0)
+    } else {
+        0
     };
     let src_sa = SOCKADDR_IN6 {
         sin6_family: AF_INET6,
@@ -153,7 +171,9 @@ fn icmp_v6(
                 Byte: src_v6.octets(),
             },
         },
-        Anonymous: Default::default(),
+        Anonymous: SOCKADDR_IN6_0 {
+            sin6_scope_id: src_scope_id,
+        },
     };
     let dst_sa = SOCKADDR_IN6 {
         sin6_family: AF_INET6,
@@ -162,7 +182,9 @@ fn icmp_v6(
         sin6_addr: IN6_ADDR {
             u: IN6_ADDR_0 { Byte: dst.octets() },
         },
-        Anonymous: Default::default(),
+        Anonymous: SOCKADDR_IN6_0 {
+            sin6_scope_id: dst_scope_id,
+        },
     };
 
     let opts = IP_OPTION_INFORMATION {
@@ -219,7 +241,7 @@ fn icmp_v6(
             too_big,
             rtt_ms: (replied || ttl_expired).then_some(rep.RoundTripTime),
             responder: Some(responder),
-            path_iface: req.source_iface,
+            path_iface: confirmed_iface,
         });
     }
 
@@ -228,6 +250,6 @@ fn icmp_v6(
         too_big: last_err == IP_PACKET_TOO_BIG,
         rtt_ms: None,
         responder: None,
-        path_iface: req.source_iface,
+        path_iface: confirmed_iface,
     })
 }

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::os::windows::io::AsRawSocket;
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,7 @@ use windows::Win32::Networking::WinSock::{
     SOCKET, SOL_SOCKET, WSAPOLL_EVENT_FLAGS, WSAPOLLFD, WSAPoll, getsockopt, setsockopt,
 };
 
-use crate::helpers::ip_to_luid_from_adapters;
+use crate::helpers::{ip_and_scope_to_luid, select_source_addr_for_target};
 use crate::inventory::collect_adapters;
 
 pub fn tcp_connect(req: TcpRequest, cx: &OpCtx) -> Result<TcpOutcome, OsError> {
@@ -36,32 +36,44 @@ pub fn tcp_connect(req: TcpRequest, cx: &OpCtx) -> Result<TcpOutcome, OsError> {
     let raw = SOCKET(sock.as_raw_socket() as usize);
 
     let adapters = collect_adapters().unwrap_or_default();
-    if let Some(sel_luid) = req.source_iface
-        && let Some(a) = adapters.iter().find(|a| a.luid == sel_luid)
-    {
+    let selected_if_index = req
+        .source_iface
+        .and_then(|sel_luid| adapters.iter().find(|a| a.luid == sel_luid))
+        .map(|a| a.if_index.0);
+    if let Some(if_index) = selected_if_index {
         if is_v4 {
-            let if_be = a.if_index.0.to_be().to_ne_bytes();
+            let if_be = if_index.to_be().to_ne_bytes();
             let _ = unsafe { setsockopt(raw, IPPROTO_IP.0, IP_UNICAST_IF, Some(&if_be)) };
-            if let Some(src_ip) = a.addresses.iter().find_map(|e| match e.addr.0 {
-                IpAddr::V4(v4) if !v4.is_unspecified() => Some(IpAddr::V4(v4)),
-                _ => None,
-            }) {
-                let _ = sock.bind(&SocketAddr::new(src_ip, 0).into());
-            }
         } else {
-            let if_ne = a.if_index.0.to_ne_bytes();
+            let if_ne = if_index.to_ne_bytes();
             let _ = unsafe { setsockopt(raw, IPPROTO_IPV6.0, IPV6_UNICAST_IF, Some(&if_ne)) };
-            if let Some(src_ip) = a.addresses.iter().find_map(|e| match e.addr.0 {
-                IpAddr::V6(v6) if !v6.is_unspecified() => Some(IpAddr::V6(v6)),
-                _ => None,
-            }) {
-                let _ = sock.bind(&SocketAddr::new(src_ip, 0).into());
-            }
         }
+    }
+    let bound = select_source_addr_for_target(&adapters, req.source_iface, None, req.target.0);
+    if let Some((src_ip, src_scope_id, _)) = bound {
+        let bind_sa = match src_ip {
+            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), 0),
+            IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, 0, 0, src_scope_id)),
+        };
+        let _ = sock.bind(&bind_sa.into());
     }
 
     let _ = sock.set_nonblocking(true);
-    let target_sa = SocketAddr::new(req.target.0, req.port);
+    let target_sa = match req.target.0 {
+        IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), req.port),
+        IpAddr::V6(v6) => {
+            let scope_id = if v6.is_unicast_link_local() {
+                bound
+                    .and_then(|(_, _, luid)| adapters.iter().find(|a| a.luid == luid))
+                    .map(|a| a.if_index.0)
+                    .or(selected_if_index)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            SocketAddr::V6(SocketAddrV6::new(v6, req.port, 0, scope_id))
+        }
+    };
     let outcome = match sock.connect(&target_sa.into()) {
         Ok(()) => TcpResultKind::Ok,
         Err(e) => {
@@ -111,17 +123,15 @@ pub fn tcp_connect(req: TcpRequest, cx: &OpCtx) -> Result<TcpOutcome, OsError> {
         }
     };
 
-    let local_ip = sock
-        .local_addr()
-        .ok()
-        .and_then(|a| a.as_socket())
-        .map(|sa| sa.ip())
-        .filter(|ip| {
-            *ip != IpAddr::V4(Ipv4Addr::UNSPECIFIED) && *ip != IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-        });
-    let path_iface = local_ip
-        .and_then(|ip| ip_to_luid_from_adapters(ip, &adapters))
-        .or(req.source_iface);
+    let local_sa = sock.local_addr().ok().and_then(|a| match a.as_socket()? {
+        SocketAddr::V4(sa) if !sa.ip().is_unspecified() => Some((IpAddr::V4(*sa.ip()), 0)),
+        SocketAddr::V6(sa) if !sa.ip().is_unspecified() => {
+            Some((IpAddr::V6(*sa.ip()), sa.scope_id()))
+        }
+        _ => None,
+    });
+    let local_ip = local_sa.map(|(ip, _)| ip);
+    let path_iface = local_sa.and_then(|(ip, scope)| ip_and_scope_to_luid(ip, scope, &adapters));
 
     Ok(TcpOutcome {
         outcome,
